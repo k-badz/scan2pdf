@@ -93,7 +93,9 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 
 ### Vectorisation (`--vector`)
 
-- **Chosen: outline tracing (potrace).** Upscale ×4 (bicubic), **local threshold** = halfway between paper and the local ink level (erode 15×15, blur σ = 20, clamped to 170), potrace `-t 4 -a 1.0 -O 0.2`.
+- **Chosen: outline tracing (potrace).** Upscale ×4 (bicubic), **local threshold** = halfway between paper and the local ink level (erode 15×15, blur σ = 20, clamped to 170), potrace `-t 4 -a 1.0 -O 0.5 -u 2`.
+  - `-O 0.5 -u 2` (coarser curve optimisation, coordinates rounded to ½ px at ×4 = ⅛ source px) instead of `-O 0.2` and the default `-u 10`: outlines −34% (2.77 → 1.83 MB on the 4-page real scan), no difference visible at 600 dpi. The vector file is now about as large as the raster one.
+  - *Rejected:* tracing at ×2 instead of ×4: −33%, but slightly blunter shapes.
   - *Rejected:* fixed threshold (150–175): broke lighter print.
 - **Photos stay raster:** `photo_mask` looks for filled mid-tones. A 9×9 erosion removes thin text strokes (otherwise light print counted as photo). Seeds grow to the whole connected figure including its labels, capped at 25% of the page.
 - *Rejected (compared with the owner): re-setting text in a font* (ClearScan-like). Recognised words set in Liberation Serif/Sans/Mono, face chosen by correlating the rendered word with the scan, per-line voting, fallback to tracing. Problems:
@@ -103,7 +105,7 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 
   The owner judged tracing "clearly better".
 - **Experimental `--glyph-reuse` (`glyph_reuse.py`), still being evaluated by the owner.** Like JBIG2/DjVu symbol dictionaries: connected components of glyph size (≤ 64 px, ≥ 6 px area) are binarised exactly like `trace_page`. They are clustered by **shape**: bitmap XOR ≤ 0.20 × area after centroid alignment, or 0.10 for digits. OCR labels only veto a merge, against the first label seen in the cluster. Each cluster gets a template: members aligned at ×4, grayscale averaged, thresholded. **Every member is verified** against its template (XOR ≤ 0.15 at ×4), and a member that fails keeps its own outline. This guards against silently swapping e.g. 6 and 8. Templates are Form XObjects without a colour; per page, one layer marked `/BookscanInk` + `/BookscanGlyphs` sets the fill colour and places them. The rest of the page (figures, unique shapes) is traced as before, with the reused glyphs erased from the bitmap.
-  - On the 4-page real scan: 70% of 10.2k shapes from 1.26k templates, outlines 2.77 → 1.30 MB, file −40%. OCR of renders before/after showed no letter substitution, only OCR noise. With more pages the share of reused glyphs should grow and template cost per page fall.
+  - On the 4-page real scan: 70% of 10.2k shapes from 1.26k templates, outlines 1.83 → 0.91 MB incl. templates (with `-O 0.5 -u 2`), file 2.09 → 1.43 MB (−32%). OCR of renders before/after showed no letter substitution, only OCR noise. With more pages the share of reused glyphs should grow and template cost per page fall.
   - At 0.12 tolerance only 40% matched: at source resolution, sub-pixel misalignment alone gives ~12% XOR on small letters.
   - Memory: all glyph crops of the run are kept in the main process; fine per chapter, not yet tried on the whole book in one run.
 - *Rejected: dewarping camera photos* (`page-dewarp`). It badly distorted raw spread photos. Flattening is left to the app (vFlat does it well); the script assumes flat pages.
@@ -127,7 +129,7 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 - Photos with large areas of smooth, even tone come out washed out (pale, with a darker rim): the background flattening in `clean_page` takes such areas for paper. Seen on the synthetic test photo; the photos in the owner's real scan, which have more contrast and fine detail, were fine. *Not fixed on purpose:* skipping flattening inside `photo_mask` areas would leave pixels elsewhere unchanged, but `photo_mask` also catches some dense diagrams and gray tables, which would then keep the gutter shadow behind them.
 - Without `--layout`/`--canvas`, the canvas is per run. With a fixed canvas, larger pages are scaled down (with a warning).
 - `photo_mask` is a heuristic: dark, dense diagrams or tables with a gray background can be taken for photos (they stay raster, which is safe).
-- Size: ~0.5 MB per page lossless, ~0.75 MB with `--vector`.
+- Size: ~0.5 MB per page lossless, about the same with `--vector`, ~0.35 MB with `--vector --glyph-reuse`.
 - `recolor_pdf.py`: annotations (highlights, form fields, link borders) are drawn after the page content and keep their colours. JPEG 2000 photos ignore `/Decode`, so they stay negative in night mode (the script warns). Inline images are not touched. Rendering speed of blend modes on phones is untested.
 
 ## Verifying changes

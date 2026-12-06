@@ -212,7 +212,7 @@ def potrace_bitmap(bw, dpi, fg_hex, pdf_path):
     pbm = pdf_path[:-4] + ".pbm"
     with open(pbm, "wb") as f:
         f.write(f"P4\n{w} {h}\n".encode()); f.write(np.packbits(bw, axis=1).tobytes())
-    subprocess.run(["potrace", pbm, "-b", "pdf", "-r", str(dpi), "-t", "4", "-a", "1.0", "-O", "0.2",
+    subprocess.run(["potrace", pbm, "-b", "pdf", "-r", str(dpi), "-t", "4", "-a", "1.0", "-O", "0.5", "-u", "2",
                     "-C", "#" + fg_hex, "-o", pdf_path], check=True)
     os.remove(pbm)
     return pdf_path
