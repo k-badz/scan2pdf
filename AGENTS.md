@@ -2,11 +2,11 @@
 
 Notes for coding agents and contributors. User documentation is in [README.md](README.md).
 
-The owner scans their **own** paper copy of a thick textbook (~1150 pages, no legal e-book exists) with the vFlat app (flattens curved pages, exports grayscale PDF at ~215–226 dpi) and turns it into PDFs to read on a phone. Everything is in one script, `bookscan_pdf.py`.
+The owner scans their **own** paper copy of a thick textbook (~1150 pages, no legal e-book exists) with the vFlat app (flattens curved pages, exports grayscale PDF at ~215–226 dpi) and turns it into PDFs to read on a phone. The scan pipeline is one script, `bookscan_pdf.py`. A second script, `recolor_pdf.py`, gives existing vector PDFs (e.g. a companion book the owner has as an e-book) the same colour modes; it imports `MODES` and `ALL_MODES` from `bookscan_pdf.py`.
 
 ## Copyright: hard rules
 
-- **Never** add scans, PDFs, screenshots or text from the real book to the repo: not in tests, README, issues or examples. Don't name the book either.
+- **Never** add scans, PDFs, screenshots or text from the real book to the repo: not in tests, README, issues or examples. Don't name the book either. The same applies to the owner's e-books.
 - Test data is **synthetic only** (`tests/make_synthetic_scan.py` generates its own text and drawings).
 - `.gitignore` excludes `*.pdf`, `*.png`, `*.jpg` etc. on purpose. Don't change that unless the owner asks. If the README ever needs an image, generate it synthetically and add an exception (`!docs/example.png`).
 - Before committing, check `git status` and `git ls-files` for unexpected binary files.
@@ -104,6 +104,16 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
   The owner judged tracing "clearly better".
 - *Rejected: dewarping camera photos* (`page-dewarp`). It badly distorted raw spread photos. Flattening is left to the app (vFlat does it well); the script assumes flat pages.
 
+### Recolouring existing PDFs (`recolor_pdf.py`)
+
+- **Blend modes, not colour rewriting.** Each page is wrapped: `q`, an opaque white rectangle, `Q q`, the original content, `Q`, then full-page rectangles with ExtGState blend modes. Light modes: Multiply by `m = (bg − fg) / (1 − fg)`, then Screen with `fg`. Dark modes: Difference with white first (inverts), then Multiply by `m = (fg − bg) / (1 − bg)` and Screen with `bg`. Per channel this is exactly `out = fg + (bg − fg) · v`, the same mapping as the palette in `apply_mode`.
+- Rewriting colour operators in content streams was not used: e-books mix DeviceGray/RGB/CMYK, Separation (spot) colours, shadings and images, and each would need its own mapping.
+- **The white backdrop is required.** The page group's initial backdrop is transparent, so without it, blending over unpainted paper would just paint the blend colour.
+- **Page `/Group` with `/CS /DeviceRGB`:** in a CMYK blending space, Multiply and Screen act differently.
+- **Photos positive in night mode (owner's choice):** continuous-tone images (8+ bits, not masks, not Indexed) get an inverted `/Decode`, so the page-wide inversion turns them back. 1-bit images and vectors (line art) are inverted with the page. Negative photos were also shown to the owner; positive was preferred despite light rectangles from white photo backgrounds.
+- qpdf moves inherited `/Resources` onto each page when the PDF is opened, so adding the blend-mode resources never hides inherited fonts (`tests/test_recolor.py` page 2 guards this).
+- Checked on a 1225-page e-book: about 1 s per mode, +4% size (~600 bytes per page); background colours exact (±1) in poppler, PDFium and MuPDF.
+
 ## Known limitations
 
 - Quality is limited by the source (~220 dpi). Very thin serifs can round off slightly with `--vector`.
@@ -114,11 +124,12 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 - Without `--layout`/`--canvas`, the canvas is per run. With a fixed canvas, larger pages are scaled down (with a warning).
 - `photo_mask` is a heuristic: dark, dense diagrams or tables with a gray background can be taken for photos (they stay raster, which is safe).
 - Size: ~0.5 MB per page lossless, ~0.75 MB with `--vector`.
+- `recolor_pdf.py`: annotations (highlights, form fields, link borders) are drawn after the page content and keep their colours. JPEG 2000 photos ignore `/Decode`, so they stay negative in night mode (the script warns). Inline images are not touched. Rendering speed of blend modes on phones is untested.
 
 ## Verifying changes
 
 - Needs `tesseract` (with `eng`) and `potrace` in `PATH`, plus `pip install -r requirements.txt pytest`.
-- `python -m pytest -q tests` (~11 s): end-to-end on a synthetic scan. Covers every mode and `--vector`, and checks page count, equal page sizes, the Indexed palette, the OCR layer, vector curves in the mode's text colour, nested bookmarks, page labels, `--layout` and `--canvas`. CI runs the same test (`.github/workflows/test.yml`).
+- `python -m pytest -q tests` (~12 s): `test_recolor.py` checks the rendered paper, ink and photo colours of `recolor_pdf.py` in every mode, text extraction and bookmarks; `test_smoke.py` runs end-to-end on a synthetic scan. Covers every mode and `--vector`, and checks page count, equal page sizes, the Indexed palette, the OCR layer, vector curves in the mode's text colour, nested bookmarks, page labels, `--layout` and `--canvas`. CI runs the same tests (`.github/workflows/test.yml`).
 - The repo uses the SHA-256 git object format, which `actions/checkout` can't fetch, so CI checks out with plain git.
 - Visually: `pdftoppm -r 300 -f 1 -l 1 -png result.pdf preview`, then zoom in on letter edges (soft in raster mode, smooth with `--vector`), the gutter shadow (gone) and headers (same height on every page).
 - Text selection: temporarily change `setTextRenderMode(3)` to `0` in `build_pdf` to see the OCR layer drawn over the scan.

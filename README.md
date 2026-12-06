@@ -98,11 +98,27 @@ Every page of one run has the same size: the canvas is the largest cropped page 
 - In `night`, photos show as negatives, while line drawings look fine.
 - Scan quality matters most. Even lighting, a flat page and the app's highest resolution give the best result.
 
+## Recolouring an existing PDF (e-books)
+
+`recolor_pdf.py` gives a PDF that already has real text, such as a publisher's e-book, the same sepia, gray and night colours. Nothing is rasterised: text stays vector, selectable and searchable, and bookmarks, links and page labels are kept. The file grows by under 1 KB per page.
+
+```bash
+# three files at once: "book sepia.pdf", "book gray.pdf", "book night.pdf"
+python recolor_pdf.py book.pdf
+
+python recolor_pdf.py book.pdf -o book-night.pdf --mode night
+python recolor_pdf.py book.pdf --mode custom --bg 2B2520 --fg E8DCC8
+```
+
+Each page gets a few full-page rectangles in PDF blend modes that turn white paper into the background colour and black ink into the text colour. In `night`, photos are kept positive, while line drawings and vector figures are inverted with the page. A photo with a white background therefore shows as a light rectangle on the dark page. The only requirement is `pikepdf`, already in `requirements.txt`.
+
 ## Tests
 
 ```bash
-python -m pytest -q tests      # or: python tests/test_smoke.py
+python -m pytest -q tests      # or: python tests/test_smoke.py; python tests/test_recolor.py
 ```
+
+`tests/test_recolor.py` generates a small vector PDF and checks the rendered colours of `recolor_pdf.py`.
 
 The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. No copyrighted material is used or stored.
 
