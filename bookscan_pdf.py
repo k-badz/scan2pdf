@@ -612,7 +612,7 @@ def main():
             if a.glyph_reuse:
                 import glyph_reuse
                 print("    glyph reuse (experimental)...")
-                erase, placements, templates = glyph_reuse.run(ex, vecs, hocrs, dpi, tmp)
+                erase, placements, templates = glyph_reuse.run(ex, vecs, dpi, tmp, jobs=jobs)
                 rjobs = [(v, dpi, v[:-4] + ".pdf", e) for v, e in zip(vecs, erase)]
                 vecs = list(ex.map(glyph_reuse.residual_task, rjobs))
                 glyph_layers = (placements, templates)

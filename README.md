@@ -63,7 +63,7 @@ python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 |---|---|
 | `--mode` | `sepia`, `gray`, `night`, `white`, `all` (= sepia + gray + night, default) or `custom` |
 | `--vector` | Vector outlines for text and line art (needs potrace). Files about the same size as without it. |
-| `--glyph-reuse` | **Experimental**, with `--vector`: repeated letter shapes are traced once and reused on every page (like a font built from the scan). About 30% smaller files than plain `--vector`. |
+| `--glyph-reuse` | **Experimental**, with `--vector`: repeated letter shapes are traced once and reused on every page (like a font built from the scan). About half the size of plain `--vector`; slower (about 2.5 s of CPU time per page). |
 | `--glyph-debug` | With `--glyph-reuse`: also writes `<output> glyphs.pdf`, with the reused letters in red. |
 | `--first-page N` | Number of the first page. It decides even/odd alignment. |
 | `-o FILE` | Output name. With `--mode all`, the mode name is appended. |
@@ -95,7 +95,7 @@ Every page of one run has the same size: the canvas is the largest cropped page 
 
 ### Tips
 
-- Process a whole book chapter by chapter, with one `--layout` file. Lossless pages are about 0.5 MB each, about the same with `--vector`, or about 0.35 MB with `--vector --glyph-reuse`.
+- Process a whole book chapter by chapter, with one `--layout` file. Lossless pages are about 0.5 MB each, about the same with `--vector`, or about 0.25 MB with `--vector --glyph-reuse`.
 - Don't combine `night` with a reader app's own night/invert mode, because inverting brings the light background back.
 - In `night`, photos show as negatives, while line drawings look fine.
 - Scan quality matters most. Even lighting, a flat page and the app's highest resolution give the best result.
