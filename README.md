@@ -95,7 +95,7 @@ Every page of one run has the same size: the canvas is the largest cropped page 
 
 ### Tips
 
-- Process a whole book chapter by chapter, with one `--layout` file. Lossless pages are about 0.5 MB each, about the same with `--vector`, or about 0.25 MB with `--vector --glyph-reuse`.
+- Process a whole book chapter by chapter, with one `--layout` file. Lossless pages are about 0.5 MB each, about 0.3 MB with `--vector`, or about 0.15 MB with `--vector --glyph-reuse` (measured on 4 pages, one of them with photos).
 - Don't combine `night` with a reader app's own night/invert mode, because inverting brings the light background back.
 - In `night`, photos show as negatives, while line drawings look fine.
 - Scan quality matters most. Even lighting, a flat page and the app's highest resolution give the best result.

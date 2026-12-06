@@ -7,3 +7,4 @@ pillow>=10.0
 pikepdf>=8.0
 lxml>=4.9
 reportlab>=4.0
+fonttools>=4.0      # optional: smaller embedded font for the invisible text layer

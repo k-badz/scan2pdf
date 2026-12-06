@@ -41,7 +41,7 @@ import os, re
 import numpy as np, cv2, pikepdf
 from PIL import Image
 
-from bookscan_pdf import INK, ink_levels, ink_mask, potrace_bitmap, threshold_map
+from bookscan_pdf import INK, UNITS, ink_levels, ink_mask, potrace_bitmap, threshold_map
 
 UP = 4              # same 4x upscale as trace_page
 PAD = 3             # source px around a component (cubic upscaling looks 2 px around)
@@ -498,26 +498,27 @@ def run(ex, vec_pngs, dpi, tmp, log=print, jobs=4):
 
 def add_glyph_layers(pdf, placements, templates, dpi):
     """One Form XObject per template (no colour: it inherits the layer's fill colour), and per page
-    a layer of references, marked so apply_mode recolours it."""
-    forms = []
+    a layer of references, marked so apply_mode recolours it. Everything is in potrace's units (UNITS per
+    px at 4x): the layer sets that scale once, and each glyph is placed by a whole-unit move from the one
+    before, in reading order (a few digits per glyph instead of a full matrix; nothing is rounded)."""
+    forms, u = [], 72.0 / (dpi * UP * UNITS)                        # one unit in points
     for path, (FH, FW) in templates:
         with pikepdf.open(path) as src:
             data = src.pages[0].obj.Contents.read_bytes()
-            box = [float(v) for v in src.pages[0].mediabox]
-        data = re.sub(rb"(?m)^(?:[\d.]+ [\d.]+ [\d.]+ rg|[\d.]+ g)$", b"", data)
-        forms.append(pdf.make_stream(data, Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form,
-                                     BBox=box, Resources=pikepdf.Dictionary()))
-    k = 72.0 / (dpi * UP)
+        data = data.partition(b" cm\n")[2]                     # potrace's scale to points (rounded)
+        data = re.sub(rb"(?m)^(?:[\d.]+ [\d.]+ [\d.]+ rg|[\d.]+ g)$\n?", b"", data)
+        forms.append(pdf.make_stream(data, Subtype=pikepdf.Name.Form, BBox=[0, 0, UNITS * UP * FW, UNITS * UP * FH]))
     for page, refs in zip(pdf.pages, placements):
         if not refs:
             continue
-        page_h = float(page.mediabox[3])
-        xobj, lines = pikepdf.Dictionary(), [b"0 g"]
-        for t, fy, fx in refs:
+        page_h = round(float(page.mediabox[3]) * dpi * UP / 72.0)      # page height, 4x px
+        xobj, lines, px, py = pikepdf.Dictionary(), [b"0 g", b"%.9f 0 0 %.9f 0 0 cm" % (u, u)], 0, 0
+        pos = sorted((UNITS * (page_h - fy - templates[t][1][0]), UNITS * fx, t) for t, fy, fx in refs)
+        for y, x, t in sorted(pos, key=lambda p: (-p[0] // (5 * UP * UNITS), p[1])):   # by line (5 source px), then x
             name = f"/T{t}"
             xobj[name] = forms[t]
-            FH = templates[t][1][0]
-            lines.append(b"q 1 0 0 1 %.3f %.3f cm %s Do Q" % (fx * k, page_h - (fy + FH) * k, name.encode()))
+            lines.append(b"1 0 0 1 %d %d cm %s Do" % (x - px, y - py, name.encode()))
+            px, py = x, y
         layer = pdf.make_stream(b"\n".join(lines) + b"\n", Type=pikepdf.Name.XObject,
                                 Subtype=pikepdf.Name.Form, BBox=[float(v) for v in page.mediabox],
                                 Resources=pikepdf.Dictionary(XObject=xobj))

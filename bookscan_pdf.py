@@ -76,6 +76,27 @@ def list_inputs(paths):
 
 _open_pdfs = {}                                 # per worker process: path -> open pikepdf.Pdf
 
+def page_dpi(src, default_dpi):
+    """(horizontal dpi, vertical dpi) of a page from the file headers only (nothing is decoded), or
+    None for a PDF page without an image. The same values as load_page."""
+    path, idx = src
+    if idx is None:
+        with Image.open(path) as pil:
+            dx, dy = (tuple(pil.info.get("dpi", ())) + (0, 0))[:2]
+        dx = float(dx or default_dpi)
+        return dx, float(dy or dx)
+    if path not in _open_pdfs:
+        _open_pdfs[path] = pikepdf.open(path)
+    pg = _open_pdfs[path].pages[idx]
+    imgs = list(pg.images.values())
+    if not imgs:
+        return None
+    best = max(imgs, key=lambda im: int(im.Width) * int(im.Height))
+    mb = [float(v) for v in pg.mediabox]
+    pw_in, ph_in = (mb[2] - mb[0]) / 72.0, (mb[3] - mb[1]) / 72.0
+    dx = int(best.Width) / pw_in if pw_in > 0 else default_dpi
+    return dx, (int(best.Height) / ph_in if ph_in > 0 else dx)
+
 def load_page(src, default_dpi):
     """(path, page index) -> (grayscale np.float32 0..1 image, horizontal dpi, vertical dpi), or None
     for a page without an image. Only one page is decoded at a time (a whole book would need tens of GB).
@@ -210,16 +231,48 @@ def threshold_map(img):
     ink = np.clip(cv2.GaussianBlur(ink, (0, 0), 20), 0, 170)
     return (255 + ink) / 2
 
+UNITS = 1        # potrace -u: coordinates in whole pixels of the 4x bitmap (1/4 source px)
+
 def potrace_bitmap(bw, dpi, fg_hex, pdf_path):
     """Traces a 0/1 bitmap (at dpi) into a one-page PDF of filled outlines."""
     h, w = bw.shape
     pbm = pdf_path[:-4] + ".pbm"
     with open(pbm, "wb") as f:
         f.write(f"P4\n{w} {h}\n".encode()); f.write(np.packbits(bw, axis=1).tobytes())
-    subprocess.run(["potrace", pbm, "-b", "pdf", "-r", str(dpi), "-t", "4", "-a", "1.0", "-O", "0.5", "-u", "2",
+    subprocess.run(["potrace", pbm, "-b", "pdf", "-r", str(dpi), "-t", "4", "-a", "1.0", "-O", "1.0", "-u", str(UNITS),
                     "-C", "#" + fg_hex, "-o", pdf_path], check=True)
     os.remove(pbm)
+    with pikepdf.open(pdf_path, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        page.Contents = pdf.make_stream(compact_outlines(page.Contents.read_bytes()))
+        pdf.save(pdf_path)
     return pdf_path
+
+def compact_outlines(data):
+    """potrace's paths with the same shapes in fewer bytes. potrace writes every point in page
+    coordinates (5 digits each) and fills each shape (an outline and its holes) separately. Here each
+    shape gets its own origin, moved from the previous one by a translation in whole units (nothing is
+    rounded: the shapes stay exact), and its points are written from that origin, in 1-3 digits. 'h'
+    before a fill is dropped (a fill closes every subpath)."""
+    out, group, ox, oy = [], [], 0, 0
+    for line in data.split(b"\n"):
+        t = line.split()
+        if not t:
+            continue
+        op = t[-1]
+        if op in (b"m", b"l", b"c"):
+            group.append((op, [int(v) for v in t[:-1]]))
+        elif op == b"h":
+            continue
+        elif op == b"f" and group:
+            x0 = min(min(v[0::2]) for _, v in group); y0 = min(min(v[1::2]) for _, v in group)
+            out.append(b"1 0 0 1 %d %d cm" % (x0 - ox, y0 - oy)); ox, oy = x0, y0
+            for o, v in group:
+                out.append(b" ".join(b"%d" % (c - (x0, y0)[i % 2]) for i, c in enumerate(v)) + b" " + o)
+            out.append(b"f"); group = []
+        else:
+            out.append(line.strip())
+    return b"\n".join(out) + b"\n"
 
 HAIR = 15        # window (4x px, ~1.75 source px) in which a stroke's own peak is looked for
 
@@ -264,6 +317,45 @@ def trace_page(img, dpi, fg_hex, pdf_path, erase=(), bw=None):
 
 INK = pikepdf.Name("/BookscanInk")              # marks traced outlines, recoloured by apply_mode
 
+def _png_idat(path):
+    """(width, height, zlib data with PNG row filters) of an 8-bit grayscale PNG, or None."""
+    import struct
+    with open(path, "rb") as f:
+        b = f.read()
+    if b[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat, head = 8, [], None
+    while pos < len(b):
+        n, kind = struct.unpack(">I4s", b[pos:pos + 8])
+        chunk = b[pos + 8:pos + 8 + n]; pos += 12 + n
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", chunk)
+        elif kind == b"IDAT":
+            idat.append(chunk)
+    if not head or head[2:5] != (8, 0, 0) or head[6] != 0:      # 8 bit, gray, not interlaced
+        return None
+    return head[0], head[1], b"".join(idat)
+
+def embed_pngs(pdf, pngs):
+    """Replaces each page image (reportlab re-encodes it as plain Flate) by the data of its PNG file,
+    which carries PNG row filters (PDF /Predictor 15): the same pixels, smaller (a photo by about 20%)."""
+    def images(xobjs):
+        for xo in xobjs.values():
+            if xo.get("/Subtype") == pikepdf.Name.Image:
+                yield xo
+            elif xo.get("/Subtype") == pikepdf.Name.Form:
+                yield from images(xo.get("/Resources", {}).get("/XObject", {}))
+    for page, png in zip(pdf.pages, pngs):
+        r = _png_idat(png)
+        if r is None:
+            continue
+        w, h, data = r
+        for im in images(page.Resources.get("/XObject", {})):
+            if int(im.Width) == w and int(im.Height) == h and im.get("/ColorSpace") == pikepdf.Name.DeviceGray \
+                    and int(im.BitsPerComponent) == 8 and len(data) < len(im.read_raw_bytes()):
+                im.write(data, filter=pikepdf.Name.FlateDecode,
+                         decode_parms=pikepdf.Dictionary(Predictor=15, Colors=1, BitsPerComponent=8, Columns=w))
+
 def add_vector_overlays(pdf, overlay_pdfs):
     """Puts each potrace page (traced once, in black) over its page. Returns the opened overlay
     PDFs, which must stay open until pdf is saved."""
@@ -304,8 +396,32 @@ def _tv(t, key):
     m = re.search(key + r" ([-\d. ]+)", t or "")
     return [float(v) for v in m.group(1).split()] if m else None
 
+def _c(v):
+    """Hundredths as a short decimal number: 1234 -> 12.34, 1200 -> 12, -5 -> -.05."""
+    t = "%s%d.%02d" % ("-" if v < 0 else "", abs(v) // 100, abs(v) % 100)
+    t = t.rstrip("0").rstrip(".")
+    return t.replace("0.", ".", 1) if t.startswith(("0.", "-0.")) else t or "0"
+
+def _hollow_font(path, out):
+    """A copy of the TTF font without glyph outlines (widths, character map and names kept). The text
+    layer is invisible (render mode 3), so only the widths matter; the embedded subset shrinks from
+    about 19 kB to a few kB. Without fontTools, the font as it is."""
+    try:
+        from fontTools.ttLib import TTFont as FT
+        from fontTools.ttLib.tables._g_l_y_f import Glyph
+    except ImportError:
+        return path
+    f = FT(path)
+    for name in f.getGlyphOrder():
+        f["glyf"][name] = Glyph()
+    for tag in ("fpgm", "prep", "cvt ", "hdmx", "LTSH", "VDMX", "kern", "GPOS", "GSUB", "GDEF", "gasp"):
+        if tag in f:
+            del f[tag]
+    f.save(out)
+    return out
+
 def build_pdf(out_pdf, pngs, hocrs, dpis):
-    pdfmetrics.registerFont(TTFont(FONT, _find_font()))
+    pdfmetrics.registerFont(TTFont(FONT, _hollow_font(_find_font(), out_pdf[:-4] + "_font.ttf")))
     c = rl_canvas.Canvas(out_pdf)
     for png, hocr, dpi in zip(pngs, hocrs, dpis):
         doc = lxml_html.parse(hocr)
@@ -344,16 +460,27 @@ def build_pdf(out_pdf, pngs, hocrs, dpis):
             size_px = min(max(xsz[0] if xsz else lb[3] - lb[1], 0.5 * med_h), 1.3 * med_h)
             base_y = lb[3] + bl[1]; size = size_px * k
             tx = c.beginText(); tx.setTextRenderMode(3); tx.setFont(FONT, size)
+            # Each glyph gets its own horizontal scale (Tz, whole percent) and position: the first of a
+            # line absolutely (Tm), the next ones as moves from the one before (Td), in 1/100 pt computed
+            # from rounded absolute positions, so nothing accumulates. Fewer bytes than a Tm per glyph.
+            y = round((H - base_y) * k * 100)
+            last = [None]
+            def put(ch, x0, x1):
+                cw = pdfmetrics.stringWidth(ch, FONT, size)
+                tx._code.append("%d Tz" % round(max(10, min(400, 100 * (x1 - x0) * k / cw)) if cw > 0 else 100))
+                x = round(x0 * k * 100)
+                if last[0] is None:
+                    tx._code.append("1 0 0 1 %s %s Tm" % (_c(x), _c(y)))
+                else:
+                    tx._code.append("%s 0 Td" % _c(x - last[0]))
+                last[0] = x
+                tx.textOut(ch)
             for wi, cs in enumerate(chars):
                 for ch, u in cs:
-                    cw = pdfmetrics.stringWidth(ch, FONT, size)
-                    tx.setHorizScale(max(10, min(400, 100 * (u[1] - u[0]) * k / cw)) if cw > 0 else 100)
-                    tx.setTextOrigin(u[0] * k, (H - base_y) * k); tx.textOut(ch)
+                    put(ch, u[0], u[1])
                 if wi < len(chars) - 1:
                     g0 = cs[-1][1][1]; g1 = chars[wi + 1][0][1][0]
-                    sw = pdfmetrics.stringWidth(" ", FONT, size)
-                    tx.setHorizScale(max(10, min(400, 100 * max(g1 - g0, 1) * k / sw)))
-                    tx.setTextOrigin(g0 * k, (H - base_y) * k); tx.textOut(" ")
+                    put(" ", g0, g0 + max(g1 - g0, 1))
             c.drawText(tx)
         c.showPage()
     c.save()
@@ -471,7 +598,8 @@ def apply_mode(src_pdf, dst_pdf, bg_hex, fg_hex):
         lut += bytes(round(fg[ch] + (bg[ch] - fg[ch]) * t) for ch in range(3))
     ink_op = ("%.3f %.3f %.3f rg" % tuple(v / 255 for v in fg)).encode()
     pdf = pikepdf.open(src_pdf)
-    cs = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 255, pikepdf.String(bytes(lut))])
+    cs = pdf.make_indirect(pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 255,
+                                          pikepdf.String(bytes(lut))]))       # one palette for all pages
     seen = set()
     def fix(xobjs):
         for xo in xobjs.values():
@@ -486,28 +614,29 @@ def apply_mode(src_pdf, dst_pdf, bg_hex, fg_hex):
                 fix(xo.get("/Resources", {}).get("/XObject", {}))
     for page in pdf.pages:
         fix(page.Resources.get("/XObject", {}))
-    pdf.save(dst_pdf)
+    pdf.save(dst_pdf, object_stream_mode=pikepdf.ObjectStreamMode.generate)
 
 # ----------------------------------------------------------------------------- parallel work
 # Top-level functions: they run in worker processes (--jobs), one page per call.
 
 def _clean_task(job):
-    src, default_dpi, crop_png = job
+    src, default_dpi, crop_png, (dpi, dpi_y) = job
     r = load_page(src, default_dpi)
     if r is None:
         return None
     g, dx, dy = r
+    fx, fy = dpi / dx, dpi_y / dy
+    if abs(fx - 1) > 1e-3 or abs(fy - 1) > 1e-3:      # to the print scale of the run, before cleaning:
+        g = cv2.resize(g, (max(1, round(g.shape[1] * fx)), max(1, round(g.shape[0] * fy))),  # its tone curve
+                       interpolation=cv2.INTER_AREA if fx < 1 and fy < 1 else cv2.INTER_CUBIC)  # keeps paper white
     c = clean_page(g)
     Image.fromarray(c).save(crop_png, compress_level=1)            # short-lived: fast, not small
     return c.shape, (dx, dy)
 
 def _page_task(job):
     """Places one cropped page on the canvas, OCRs it and (--vector) splits and traces it."""
-    crop_png, num, (fx, fy), W, H, dpi, base, lang, vector, glyphs = job
+    crop_png, num, W, H, dpi, base, lang, vector, glyphs = job
     crop = np.asarray(Image.open(crop_png))
-    if abs(fx - 1) > 1e-3 or abs(fy - 1) > 1e-3:                    # to the print scale of the run
-        crop = cv2.resize(crop, (max(1, round(crop.shape[1] * fx)), max(1, round(crop.shape[0] * fy))),
-                          interpolation=cv2.INTER_AREA if fx < 1 and fy < 1 else cv2.INTER_CUBIC)
     fitted = crop.shape[0] > H or crop.shape[1] > W
     im = place_page(crop, num, W, H)
     os.remove(crop_png)
@@ -524,6 +653,8 @@ def _page_task(job):
     if vector:
         pm = photo_mask(im)
         ras = np.full_like(im, 255); ras[pm > 0] = im[pm > 0]      # only photos stay raster
+        if (ras == 255).all():              # no photo: one paper pixel, stretched (the palette colours it)
+            ras = ras[:1, :1]
         draw = base + "_raster.png"; Image.fromarray(ras).save(draw, optimize=True)
         v = im.copy(); v[pm > 0] = 255
         if glyphs:                          # traced later, after shared glyphs are taken out
@@ -543,34 +674,33 @@ def parse_canvas(text):
         sys.exit(f"--canvas: expected WxH or WxH@DPI (e.g. 1500x2100@220), got {text!r}")
     return int(m.group(1)), int(m.group(2)), float(m.group(3)) if m.group(3) else None
 
-def resolve_layout(a, shapes, src_dpis):
-    """Canvas (content area in px), DPI and the scale of each page: from --canvas, from an existing
-    --layout file, or from this run (largest crop, median DPI). A new --layout file is written with
-    the values used. Every page is resampled to one horizontal and one vertical DPI (dpi, dpi_y), so
-    print has the same size on every page: vFlat gives facing pages different resolutions (4-5 % apart
-    on the owner's scans), which made the text of every other page smaller."""
+def print_scale(a, src_dpis):
+    """The horizontal and vertical DPI every page is resampled to, from --canvas, an existing --layout
+    file or this run (medians), so print has the same size on every page: vFlat gives facing pages
+    different resolutions (4-5 % apart on the owner's scans), which made the text of every other page
+    smaller. Returns (dpi, dpi_y, fixed canvas or None, source)."""
     dpi = float(np.median([d[0] for d in src_dpis]))
     aspect = float(np.median([d[1] / d[0] for d in src_dpis]))     # vertical / horizontal dpi
     dpi_y = float(np.median([d[1] for d in src_dpis]))
-    source = "this run"
-    fixed = None
     if a.canvas:
         if a.layout and os.path.exists(a.layout):
             sys.exit("Use either --canvas or an existing --layout file, not both.")
         W, H, d = parse_canvas(a.canvas)
         if d:
             dpi, dpi_y = d, d * aspect
-        fixed = (W, H); source = "--canvas"
-    elif a.layout and os.path.exists(a.layout):
+        return dpi, dpi_y, (W, H), "--canvas"
+    if a.layout and os.path.exists(a.layout):
         with open(a.layout) as f:
             lay = json.load(f)
-        fixed = int(lay["canvas_width"]), int(lay["canvas_height"])
         dpi = float(lay["dpi"])
         dpi_y = float(lay.get("dpi_y", dpi * aspect))          # files written before dpi_y existed
-        source = a.layout
-    scales = [(dpi / dx, dpi_y / dy) for dx, dy in src_dpis]
-    W, H = fixed or (max(round(s[1] * f[0]) for s, f in zip(shapes, scales)),
-                     max(round(s[0] * f[1]) for s, f in zip(shapes, scales)))
+        return dpi, dpi_y, (int(lay["canvas_width"]), int(lay["canvas_height"])), a.layout
+    return dpi, dpi_y, None, "this run"
+
+def resolve_layout(a, shapes, dpi, dpi_y, fixed, source):
+    """Canvas (content area in px): the fixed one, or this run's largest (resampled) crop. A new
+    --layout file is written with the values used."""
+    W, H = fixed or (max(s[1] for s in shapes), max(s[0] for s in shapes))
     if a.layout and not os.path.exists(a.layout):
         with open(a.layout, "w") as f:
             json.dump({"canvas_width": W, "canvas_height": H, "dpi": round(dpi, 3), "dpi_y": round(dpi_y, 3),
@@ -579,7 +709,7 @@ def resolve_layout(a, shapes, src_dpis):
                                "runs that use this file"}, f, indent=2)
             f.write("\n")
         source += f", saved to {a.layout}"
-    return W, H, dpi, scales, source
+    return W, H, source
 
 # ----------------------------------------------------------------------------- main
 def main():
@@ -629,32 +759,35 @@ def main():
         with ProcessPoolExecutor(max_workers=jobs) as ex:
             srcs = list_inputs(a.inputs)
             print(f"1/4 Loading and cleaning {len(srcs)} pages ({jobs} parallel jobs)...")
-            tasks = [(src, a.dpi, os.path.join(tmp, f"crop{i:05d}.png")) for i, src in enumerate(srcs)]
-            crop_files, shapes, src_dpis = [], [], []
-            for i, (task, r) in enumerate(zip(tasks, ex.map(_clean_task, tasks))):
-                if r is None:
-                    print(f"\n  ! {task[0][0]}: page {task[0][1] + 1} has no image, skipping", file=sys.stderr)
-                    continue
-                crop_files.append(task[2]); shapes.append(r[0]); src_dpis.append(r[1])
-                print(f"    page {i + 1}/{len(srcs)}", end="\r")
-            if not crop_files:
+            src_dpis = [page_dpi(src, a.dpi) for src in srcs]
+            for src, d in zip(srcs, src_dpis):
+                if d is None:
+                    print(f"  ! {src[0]}: page {src[1] + 1} has no image, skipping", file=sys.stderr)
+            srcs = [s_ for s_, d in zip(srcs, src_dpis) if d]; src_dpis = [d for d in src_dpis if d]
+            if not srcs:
                 sys.exit("No pages to process.")
-            t = done(t0)
-
-            # one canvas and one DPI for the whole book -> every PDF page has the same size
-            W, H, dpi, scales, source = resolve_layout(a, shapes, src_dpis)
-            n = len(crop_files)
-            fs = [f for s in scales for f in s]
+            # one print scale and one canvas for the whole book -> every PDF page has the same size
+            dpi, dpi_y, fixed, source = print_scale(a, src_dpis)
+            scales = [(dpi / dx, dpi_y / dy) for dx, dy in src_dpis]
+            fs = [f for s_ in scales for f in s_]
             if max(fs) - min(fs) > 2e-3:
-                print(f"    pages resampled to one print scale: x {min(s[0] for s in scales):.3f}-"
-                      f"{max(s[0] for s in scales):.3f}, y {min(s[1] for s in scales):.3f}-"
-                      f"{max(s[1] for s in scales):.3f}")
-            odd = [a.first_page + k for k, s in enumerate(scales) if max(abs(s[0] - 1), abs(s[1] - 1)) > 0.08]
+                print(f"    pages resampled to one print scale: x {min(s_[0] for s_ in scales):.3f}-"
+                      f"{max(s_[0] for s_ in scales):.3f}, y {min(s_[1] for s_ in scales):.3f}-"
+                      f"{max(s_[1] for s_ in scales):.3f}")
+            odd = [a.first_page + k for k, s_ in enumerate(scales) if max(abs(s_[0] - 1), abs(s_[1] - 1)) > 0.08]
             if odd:
                 print(f"  ! {len(odd)} page(s) resampled by more than 8 % (a different crop in the app?): "
                       f"{', '.join(map(str, odd[:20]))}{' ...' if len(odd) > 20 else ''}", file=sys.stderr)
+            tasks = [(src, a.dpi, os.path.join(tmp, f"crop{i:05d}.png"), (dpi, dpi_y)) for i, src in enumerate(srcs)]
+            crop_files, shapes = [], []
+            for i, (task, r) in enumerate(zip(tasks, ex.map(_clean_task, tasks))):
+                crop_files.append(task[2]); shapes.append(r[0])
+                print(f"    page {i + 1}/{len(srcs)}", end="\r")
+            t = done(t0)
+            W, H, source = resolve_layout(a, shapes, dpi, dpi_y, fixed, source)
+            n = len(crop_files)
             print(f"2/4 Page layout{'' if a.no_ocr else ', OCR'}{', tracing' if a.vector else ''}...")
-            tasks = [(cf, a.first_page + k, scales[k], W, H, dpi, os.path.join(tmp, f"p{a.first_page + k:05d}"),
+            tasks = [(cf, a.first_page + k, W, H, dpi, os.path.join(tmp, f"p{a.first_page + k:05d}"),
                       None if a.no_ocr else a.lang, a.vector, a.glyph_reuse) for k, cf in enumerate(crop_files)]
             draws, hocrs, vecs, fitted = [], [], [], []
             for k, (d, h, v, f) in enumerate(ex.map(_page_task, tasks)):
@@ -685,11 +818,12 @@ def main():
             headings = [] if a.no_ocr or a.no_bookmarks else find_headings(hocrs, a.first_page)
             master = os.path.join(tmp, "master.pdf")
             with pikepdf.open(raw) as pdf:
+                embed_pngs(pdf, draws)
                 keep = add_vector_overlays(pdf, vecs) if a.vector else []
                 if glyph_layers:
                     glyph_reuse.add_glyph_layers(pdf, *glyph_layers, dpi)
                 add_navigation(pdf, headings, a.first_page, dpi)
-                pdf.save(master)
+                pdf.save(master, object_stream_mode=pikepdf.ObjectStreamMode.generate)
                 for src in keep:
                     src.close()
             for h in headings:
