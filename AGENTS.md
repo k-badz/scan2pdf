@@ -114,14 +114,6 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 - `photo_mask` is a heuristic: dark, dense diagrams or tables with a gray background can be taken for photos (they stay raster, which is safe).
 - Size: ~0.5 MB per page lossless, ~0.75 MB with `--vector`.
 
-## Backlog (by priority)
-
-1. **Split output:** `--split-every N` / `--split-by-chapter` (chapter starts can come from `find_headings`).
-2. **Photos in night mode without the negative:** a separate image in the normal palette for `photo_mask` areas.
-3. **Hand-corrected bookmarks:** write the detected headings to a file and read back an edited list.
-4. **Less junk OCR in drawings:** skip low-confidence words inside `photo_mask` or figure areas.
-5. **`pyproject.toml`** with a `bookscan-pdf = bookscan_pdf:main` entry point, optionally published as a package.
-
 ## Verifying changes
 
 - Needs `tesseract` (with `eng`) and `potrace` in `PATH`, plus `pip install -r requirements.txt pytest`.
