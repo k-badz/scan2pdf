@@ -77,13 +77,16 @@ def list_inputs(paths):
 _open_pdfs = {}                                 # per worker process: path -> open pikepdf.Pdf
 
 def load_page(src, default_dpi):
-    """(path, page index) -> (grayscale np.float32 0..1 image, dpi), or None for a page
-    without an image. Only one page is decoded at a time (a whole book would need tens of GB)."""
+    """(path, page index) -> (grayscale np.float32 0..1 image, horizontal dpi, vertical dpi), or None
+    for a page without an image. Only one page is decoded at a time (a whole book would need tens of GB).
+    vFlat stores every page as A4 with an image of its own size (e.g. 1871x2564 and 1800x2443 px on
+    two facing pages), so the dpi differs from page to page, and between the two axes."""
     path, idx = src
     if idx is None:
         pil = Image.open(path).convert("L")
-        dpi = pil.info.get("dpi", (default_dpi, default_dpi))[0] or default_dpi
-        return np.asarray(pil, np.float32) / 255.0, float(dpi)
+        dx, dy = (tuple(pil.info.get("dpi", ())) + (0, 0))[:2]
+        dx = float(dx or default_dpi)
+        return np.asarray(pil, np.float32) / 255.0, dx, float(dy or dx)
     if path not in _open_pdfs:
         _open_pdfs[path] = pikepdf.open(path)
     pg = _open_pdfs[path].pages[idx]
@@ -93,9 +96,10 @@ def load_page(src, default_dpi):
     best = max(imgs, key=lambda im: int(im.Width) * int(im.Height))   # largest image = the scan
     pil = pikepdf.PdfImage(best).as_pil_image().convert("L")
     mb = [float(v) for v in pg.mediabox]
-    pw_in = (mb[2] - mb[0]) / 72.0
-    dpi = pil.width / pw_in if pw_in > 0 else default_dpi
-    return np.asarray(pil, np.float32) / 255.0, dpi
+    pw_in, ph_in = (mb[2] - mb[0]) / 72.0, (mb[3] - mb[1]) / 72.0
+    dx = pil.width / pw_in if pw_in > 0 else default_dpi
+    dy = pil.height / ph_in if ph_in > 0 else dx
+    return np.asarray(pil, np.float32) / 255.0, dx, dy
 
 # ----------------------------------------------------------------------------- cleanup
 def _smoothstep(x, a, b):
@@ -217,12 +221,43 @@ def potrace_bitmap(bw, dpi, fg_hex, pdf_path):
     os.remove(pbm)
     return pdf_path
 
-def trace_page(img, dpi, fg_hex, pdf_path, erase=()):
-    """Vector outlines (potrace) of everything dark in img; local threshold keeps light print intact.
-    erase: (y, x, mask) at 4x scale, pixels left out (glyphs drawn from shared templates instead)."""
+HAIR = 15        # window (4x px, ~1.75 source px) in which a stroke's own peak is looked for
+
+def ink_mask(v8, strong):
+    """Ink at 4x from v8 (ink normalised to the local ink level, 200 = ink, 100 = halfway to paper) and
+    strong (v8 >= the usual halfway threshold): strong pixels, plus fainter pixels joined to them that
+    reach half the peak of their own stroke (within HAIR). A hairline of light print often peaks well
+    under the halfway threshold and fell apart into pieces; dark and thick strokes peak at 200 or more,
+    so for them nothing changes. Noise is never added: pixels under 0.15 of ink never count, and only
+    what is connected to strong ink is kept."""
+    peak = cv2.dilate(v8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (HAIR, HAIR)))
+    level = np.clip(peak >> 1, 30, 100)
+    cand = (v8 >= level) | strong
+    n, lab = cv2.connectedComponents(cand.astype(np.uint8), connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[np.unique(lab[strong])] = True
+    keep[0] = False
+    return keep[lab]
+
+def ink_levels(img):
+    """At 4x: (v8, strong), the ink normalised to the local ink level (see ink_mask) and the pixels
+    darker than threshold_map."""
     big = cv2.resize(img, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC).astype(np.float32)
-    tbig = cv2.resize(threshold_map(img), (big.shape[1], big.shape[0]), interpolation=cv2.INTER_LINEAR)
-    bw = (big < tbig).astype(np.uint8)
+    t = cv2.resize(threshold_map(img), (big.shape[1], big.shape[0]), interpolation=cv2.INTER_LINEAR)
+    strong = big < t
+    v8 = np.clip((255 - big) / (2 * (255 - t)) * 200, 0, 240).astype(np.uint8)   # 255 - ink = 2 (255 - t)
+    return v8, strong
+
+def binarize4(img):
+    """The 4x ink mask that tracing uses: halfway between paper and the local ink level (threshold_map),
+    with faint hairlines kept (ink_mask)."""
+    return ink_mask(*ink_levels(img))
+
+def trace_page(img, dpi, fg_hex, pdf_path, erase=(), bw=None):
+    """Vector outlines (potrace) of everything dark in img; local threshold keeps light print intact.
+    erase: (y, x, mask) at 4x scale, pixels left out (glyphs drawn from shared templates instead).
+    bw: the page's binarize4() mask, if already computed."""
+    bw = (binarize4(img) if bw is None else bw).astype(np.uint8)
     for y, x, m in erase:
         bw[y:y + m.shape[0], x:x + m.shape[1]][m] = 0
     return potrace_bitmap(bw, dpi * 4, fg_hex, pdf_path)
@@ -461,15 +496,18 @@ def _clean_task(job):
     r = load_page(src, default_dpi)
     if r is None:
         return None
-    g, dpi = r
+    g, dx, dy = r
     c = clean_page(g)
     Image.fromarray(c).save(crop_png, compress_level=1)            # short-lived: fast, not small
-    return c.shape, dpi
+    return c.shape, (dx, dy)
 
 def _page_task(job):
     """Places one cropped page on the canvas, OCRs it and (--vector) splits and traces it."""
-    crop_png, num, W, H, dpi, base, lang, vector, glyphs = job
+    crop_png, num, (fx, fy), W, H, dpi, base, lang, vector, glyphs = job
     crop = np.asarray(Image.open(crop_png))
+    if abs(fx - 1) > 1e-3 or abs(fy - 1) > 1e-3:                    # to the print scale of the run
+        crop = cv2.resize(crop, (max(1, round(crop.shape[1] * fx)), max(1, round(crop.shape[0] * fy))),
+                          interpolation=cv2.INTER_AREA if fx < 1 and fy < 1 else cv2.INTER_CUBIC)
     fitted = crop.shape[0] > H or crop.shape[1] > W
     im = place_page(crop, num, W, H)
     os.remove(crop_png)
@@ -506,29 +544,42 @@ def parse_canvas(text):
     return int(m.group(1)), int(m.group(2)), float(m.group(3)) if m.group(3) else None
 
 def resolve_layout(a, shapes, src_dpis):
-    """Canvas (content area in px) and DPI: from --canvas, from an existing --layout file, or from
-    this run (largest crop, median DPI). A new --layout file is written with the values used."""
-    W, H = max(s[1] for s in shapes), max(s[0] for s in shapes)
-    dpi = float(np.median(src_dpis))
+    """Canvas (content area in px), DPI and the scale of each page: from --canvas, from an existing
+    --layout file, or from this run (largest crop, median DPI). A new --layout file is written with
+    the values used. Every page is resampled to one horizontal and one vertical DPI (dpi, dpi_y), so
+    print has the same size on every page: vFlat gives facing pages different resolutions (4-5 % apart
+    on the owner's scans), which made the text of every other page smaller."""
+    dpi = float(np.median([d[0] for d in src_dpis]))
+    aspect = float(np.median([d[1] / d[0] for d in src_dpis]))     # vertical / horizontal dpi
+    dpi_y = float(np.median([d[1] for d in src_dpis]))
     source = "this run"
+    fixed = None
     if a.canvas:
         if a.layout and os.path.exists(a.layout):
             sys.exit("Use either --canvas or an existing --layout file, not both.")
         W, H, d = parse_canvas(a.canvas)
-        dpi = d or dpi; source = "--canvas"
+        if d:
+            dpi, dpi_y = d, d * aspect
+        fixed = (W, H); source = "--canvas"
     elif a.layout and os.path.exists(a.layout):
         with open(a.layout) as f:
             lay = json.load(f)
-        W, H, dpi = int(lay["canvas_width"]), int(lay["canvas_height"]), float(lay["dpi"])
+        fixed = int(lay["canvas_width"]), int(lay["canvas_height"])
+        dpi = float(lay["dpi"])
+        dpi_y = float(lay.get("dpi_y", dpi * aspect))          # files written before dpi_y existed
         source = a.layout
+    scales = [(dpi / dx, dpi_y / dy) for dx, dy in src_dpis]
+    W, H = fixed or (max(round(s[1] * f[0]) for s, f in zip(shapes, scales)),
+                     max(round(s[0] * f[1]) for s, f in zip(shapes, scales)))
     if a.layout and not os.path.exists(a.layout):
         with open(a.layout, "w") as f:
-            json.dump({"canvas_width": W, "canvas_height": H, "dpi": round(dpi, 3),
-                       "note": "bookscan_pdf.py --layout: page canvas (px, without margins) and DPI "
-                               "shared by all runs that use this file"}, f, indent=2)
+            json.dump({"canvas_width": W, "canvas_height": H, "dpi": round(dpi, 3), "dpi_y": round(dpi_y, 3),
+                       "note": "bookscan_pdf.py --layout: page canvas (px, without margins) and the "
+                               "horizontal and vertical DPI that pages are resampled to, shared by all "
+                               "runs that use this file"}, f, indent=2)
             f.write("\n")
         source += f", saved to {a.layout}"
-    return W, H, dpi, source
+    return W, H, dpi, scales, source
 
 # ----------------------------------------------------------------------------- main
 def main():
@@ -591,10 +642,19 @@ def main():
             t = done(t0)
 
             # one canvas and one DPI for the whole book -> every PDF page has the same size
-            W, H, dpi, source = resolve_layout(a, shapes, src_dpis)
+            W, H, dpi, scales, source = resolve_layout(a, shapes, src_dpis)
             n = len(crop_files)
+            fs = [f for s in scales for f in s]
+            if max(fs) - min(fs) > 2e-3:
+                print(f"    pages resampled to one print scale: x {min(s[0] for s in scales):.3f}-"
+                      f"{max(s[0] for s in scales):.3f}, y {min(s[1] for s in scales):.3f}-"
+                      f"{max(s[1] for s in scales):.3f}")
+            odd = [a.first_page + k for k, s in enumerate(scales) if max(abs(s[0] - 1), abs(s[1] - 1)) > 0.08]
+            if odd:
+                print(f"  ! {len(odd)} page(s) resampled by more than 8 % (a different crop in the app?): "
+                      f"{', '.join(map(str, odd[:20]))}{' ...' if len(odd) > 20 else ''}", file=sys.stderr)
             print(f"2/4 Page layout{'' if a.no_ocr else ', OCR'}{', tracing' if a.vector else ''}...")
-            tasks = [(cf, a.first_page + k, W, H, dpi, os.path.join(tmp, f"p{a.first_page + k:05d}"),
+            tasks = [(cf, a.first_page + k, scales[k], W, H, dpi, os.path.join(tmp, f"p{a.first_page + k:05d}"),
                       None if a.no_ocr else a.lang, a.vector, a.glyph_reuse) for k, cf in enumerate(crop_files)]
             draws, hocrs, vecs, fitted = [], [], [], []
             for k, (d, h, v, f) in enumerate(ex.map(_page_task, tasks)):

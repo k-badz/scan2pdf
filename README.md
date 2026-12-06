@@ -10,7 +10,7 @@ The input is typically the PDF exported by a book-scanning app (e.g. vFlat, whic
 2. **Soft tone curve.** Paper becomes clean, and letters keep their anti-aliased (soft) edges: no thresholding, no sharpening.
 3. **Even-out of faded print.** A smooth, proportional darkness gain, so lightly printed passages match the rest.
 4. **Edge cleanup.** Removes page-edge lines and dark blobs at the borders.
-5. **Uniform layout.** Pages are cropped to content and placed on one common page size for the whole run. Even pages are aligned left and odd pages right, as in a book.
+5. **Uniform layout.** Pages are resampled to one print scale (scanning apps store pages at slightly different resolutions, so the text of some pages would otherwise be smaller), cropped to content and placed on one common page size for the whole run. Even pages are aligned left and odd pages right, as in a book.
 6. **OCR text layer** (Tesseract). Invisible text is placed *letter by letter* over the glyphs, so selection and search hit the right characters.
 7. **Lossless storage and colour.** Pages are stored lossless (Flate). The colour mode is applied through an indexed palette, so the image is never re-encoded.
 8. **Optional `--vector`.** Text and line art become vector outlines traced from the scan (potrace). Photos stay as images.
@@ -63,14 +63,14 @@ python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 |---|---|
 | `--mode` | `sepia`, `gray`, `night`, `white`, `all` (= sepia + gray + night, default) or `custom` |
 | `--vector` | Vector outlines for text and line art (needs potrace). Files about the same size as without it. |
-| `--glyph-reuse` | **Experimental**, with `--vector`: repeated letter shapes are traced once and reused on every page (like a font built from the scan). About half the size of plain `--vector`; slower (about 2.5 s of CPU time per page). |
+| `--glyph-reuse` | **Experimental**, with `--vector`: repeated letter shapes are traced once and reused on every page (like a font built from the scan). About half the size of plain `--vector`; slower (about 5 s of CPU time per page). |
 | `--glyph-debug` | With `--glyph-reuse`: also writes `<output> glyphs.pdf`, with the reused letters in red. |
 | `--first-page N` | Number of the first page. It decides even/odd alignment. |
 | `-o FILE` | Output name. With `--mode all`, the mode name is appended. |
 | `--bg`, `--fg` | Hex colours for `--mode custom` |
 | `--lang` | Tesseract language(s), e.g. `eng` or `eng+pol` |
 | `--dpi` | DPI for images without that information (default 220). It is read automatically from PDFs. |
-| `--layout FILE` | Page size shared between runs. If FILE doesn't exist, it is written with this run's canvas and DPI; if it exists, its values are used. |
+| `--layout FILE` | Page size and print scale shared between runs. If FILE doesn't exist, it is written with this run's canvas and DPI; if it exists, its values are used. |
 | `--canvas WxH[@DPI]` | Fixed canvas: the content area in pixels, without margins, e.g. `1500x2100@220`. Each run prints the value it used. |
 | `--no-bookmarks` | Don't add bookmarks for detected headings |
 | `--no-ocr` | Skip OCR (no text layer, no bookmarks) |
@@ -122,7 +122,7 @@ python -m pytest -q tests      # or: python tests/test_smoke.py; python tests/te
 
 `tests/test_recolor.py` generates a small vector PDF and checks the rendered colours of `recolor_pdf.py`.
 
-The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. No copyrighted material is used or stored.
+The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. Another test stores one synthetic page twice at different resolutions, as scanning apps do, and checks that the text comes out the same size on both pages. No copyrighted material is used or stored.
 
 Design decisions and rejected approaches are in [AGENTS.md](AGENTS.md).
 
