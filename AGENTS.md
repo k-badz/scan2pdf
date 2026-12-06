@@ -110,6 +110,7 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 - OCR of handwritten-style figure labels puts junk characters in the text layer (invisible, but found by search and copy).
 - If the app's PDF has its own OCR layer (vFlat sometimes adds one on the first pages), the script ignores it and takes only the page image.
 - In `night` mode photos show as negatives (the palette inverts brightness).
+- Photos with large areas of smooth, even tone come out washed out (pale, with a darker rim): the background flattening in `clean_page` takes such areas for paper. Seen on the synthetic test photo; the photos in the owner's real scan, which have more contrast and fine detail, were fine. *Not fixed on purpose:* skipping flattening inside `photo_mask` areas would leave pixels elsewhere unchanged, but `photo_mask` also catches some dense diagrams and gray tables, which would then keep the gutter shadow behind them.
 - Without `--layout`/`--canvas`, the canvas is per run. With a fixed canvas, larger pages are scaled down (with a warning).
 - `photo_mask` is a heuristic: dark, dense diagrams or tables with a gray background can be taken for photos (they stay raster, which is safe).
 - Size: ~0.5 MB per page lossless, ~0.75 MB with `--vector`.
