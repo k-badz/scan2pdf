@@ -106,6 +106,8 @@ python -m pytest -q tests      # or: python tests/test_smoke.py
 
 The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. No copyrighted material is used or stored.
 
+Design decisions, rejected approaches and the backlog are in [AGENTS.md](AGENTS.md).
+
 ## Copyright
 
 This tool is meant for making a reading copy of a book **you own**, for your personal use. Do not commit or distribute scans or outputs: `.gitignore` excludes PDFs and images on purpose.

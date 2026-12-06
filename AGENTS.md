@@ -1,0 +1,131 @@
+# AGENTS.md
+
+Notes for coding agents and contributors. User documentation is in [README.md](README.md).
+
+The owner scans their **own** paper copy of a thick textbook (~1150 pages, no legal e-book exists) with the vFlat app (flattens curved pages, exports grayscale PDF at ~215–226 dpi) and turns it into PDFs to read on a phone. Everything is in one script, `bookscan_pdf.py`.
+
+## Copyright: hard rules
+
+- **Never** add scans, PDFs, screenshots or text from the real book to the repo: not in tests, README, issues or examples. Don't name the book either.
+- Test data is **synthetic only** (`tests/make_synthetic_scan.py` generates its own text and drawings).
+- `.gitignore` excludes `*.pdf`, `*.png`, `*.jpg` etc. on purpose. Don't change that unless the owner asks. If the README ever needs an image, generate it synthetically and add an exception (`!docs/example.png`).
+- Before committing, check `git status` and `git ls-files` for unexpected binary files.
+
+## What the owner wants (don't regress)
+
+- **Soft text:** letter edges stay anti-aliased. No hard thresholding or sharpening in raster mode.
+- **No JPEG:** pages are stored lossless (Flate). JPEG left visible artifacts around letters.
+- **No harsh white:** sepia, gray and night modes; the owner reads in night and sepia.
+- **Consistency:** same page size and text scale on every page, headers at the same height.
+- **OCR selection hits the letters.**
+- Optional **vector text** (`--vector`) that is sharp at any zoom.
+
+## Pipeline
+
+```
+inputs (app PDFs / images)
+  │  list_inputs() + load_page(): one page at a time; from a PDF the LARGEST image
+  │  of the page, DPI = image width / MediaBox width
+  ▼
+[process pool, --jobs] _clean_task: clean_page() → cropped PNG in a temp dir
+  ▼
+resolve_layout()   canvas W×H = largest crop of the run, one DPI (median);
+  │                or the values from --canvas / an existing --layout file
+  ▼
+[process pool] _page_task, per page:
+  │  place_page()  even pages left, odd right, margins 90/70 px
+  │                (crop larger than a fixed canvas: scaled down, with a warning)
+  │  OCR           tesseract hocr, hocr_char_boxes=1, OMP_THREAD_LIMIT=1
+  │  [--vector]    photo_mask(): photos → raster, rest → trace_page() (potrace, black)
+  ▼
+build_pdf()        reportlab: page image (Flate) + invisible text (render mode 3) per glyph
+  ▼
+master (pikepdf)   add_vector_overlays() (forms marked /BookscanInk),
+  │                find_headings() + add_navigation() → bookmarks and /PageLabels
+  ▼
+[process pool] apply_mode() per mode: /DeviceGray → /Indexed palette (paper↔ink),
+               image data unchanged; traced outlines get the text colour
+```
+
+Worker functions (`_clean_task`, `_page_task`, `_mode_task`) must stay top-level: Windows and macOS start workers with `spawn`.
+
+## Design decisions and rejected approaches
+
+Rejected approaches were tried and compared with the owner. Don't go back to them without an explicit request.
+
+### Cleaning (`clean_page`)
+
+- **Background:** downscale ×1/8, morphological close 9×9 (removes text), median 21, light blur, upscale, then `image / background`. This follows the gutter shadow.
+  - *Rejected:* large max filter + strong blur. Left the gutter shadow, because it took paper brightness from outside the shadow.
+  - *Rejected:* off-page mask (paint out where background < 0.6 × median). It erased text deep in the gutter shadow.
+- **Tone curve:** fixed ink level `ink = 0.15` (the same on every page, for consistency), linear stretch to 0.90 with gamma 1.15 and a smoothstep knee 0.92–0.985 that only fades values close to paper.
+  - *Rejected:* gamma 1.3–1.8 and aggressive levels: jagged letters, amplified print unevenness.
+  - *Rejected:* per-page percentile ink level: pages looked inconsistent.
+- **Even-out of faded print:** darkness map `D` (dilate 15×15 at 1/8 scale, blur σ = 10), then a proportional gain `clip(0.70 / D, 1.0, 1.4)` times darkness. It is smooth, so anti-aliasing survives.
+  - *Rejected:* `erode` and subtracting the local ink level: hard edges (the owner's main complaint).
+  - A stronger gain (0.8 / 1.6) made letters look bold.
+- **Edges:** (a) dark blobs touching the image border are erased **only inside a 40 px strip** (otherwise text near the edge disappeared); (b) `_remove_edge_lines` removes long thin components near the left/right edge after a vertical close (41×5); (c) a second pass on the crop **with 90 px white padding**. Without the padding, `_bbox`'s border mask cut off edge letters, and the near-edge rules caught page numbers.
+- **One DPI per run:** vFlat writes pages at varying ppi (215–226). Per-page DPI gave pages of different sizes.
+
+### PDF and OCR
+
+- **Lossless:** PNG/Flate. With a white background, files were even smaller than JPEG q85.
+- **Per-glyph text layer:** tesseract's own PDF selected crookedly (equal letter widths per word, jumping sizes). Here each glyph gets `Tz` (horizontal scale) and `Tm` fitted to its box. Glyph boxes are used only when monotonic and of reasonable width (0.6–1.6× proportional); otherwise glyphs are spread by font advance within the word. Size comes from the line's `x_size` (clamped to 0.5–1.3× the median line height), the baseline from hOCR `baseline`. Gaps are filled with spaces so copying gives normal text.
+- **Font of the invisible layer:** DejaVu Sans, Arial or another TTF. reportlab can't embed OTF/CFF fonts (e.g. TeX Gyre).
+- **Colour modes through a palette:** `/Indexed /DeviceRGB 255 <LUT>` instead of `/DeviceGray`: no re-encoding, no loss, no cost. reportlab puts images inside Form XObjects, so `apply_mode` recurses.
+
+### Speed
+
+- **`OMP_THREAD_LIMIT=1` for tesseract.** Pages are OCR'd in parallel, and tesseract's own OpenMP threads on top of that oversubscribed the CPU: one synthetic page took over 7 minutes instead of ~1 s.
+- **Process pool** for cleaning, layout, PNG compression, OCR and tracing. Each worker loads its own page, so memory holds at most one page per worker.
+- **Trace once per page, not per mode:** potrace draws in black, and `apply_mode` replaces the colour operator (`0 g` or `r g b rg`) in forms marked `/BookscanInk`.
+- Measured (16 pages, `--mode all --vector`, 4 cores): 47.8 s → 15.1 s. `build_pdf` (reportlab) is still serial, ~0.15 s per page.
+
+### Bookmarks (`find_headings`)
+
+- Detection uses hOCR only (`x_size`, line width, `x_wconf`). Tesseract's LSTM engine reports no font face or weight.
+- Subsection headings are often body-sized (e.g. bold), so for dotted numbers a short line (< 0.6 of the column width) is enough. A bare chapter number (`7 Title`) must be clearly larger (≥ 1.2×) so numbered list items don't match.
+- A number must share its chapter number with another heading (drops e.g. "2.5 Volts" in a table), and the title must start with a capital letter and have ≥ 3 letters.
+- Running heads: the same title (digits ignored) as the first line on ≥ 2 pages is skipped.
+- **Not yet tried on the real book.** Thresholds may need tuning after the first chapter.
+
+### Vectorisation (`--vector`)
+
+- **Chosen: outline tracing (potrace).** Upscale ×4 (bicubic), **local threshold** = halfway between paper and the local ink level (erode 15×15, blur σ = 20, clamped to 170), potrace `-t 4 -a 1.0 -O 0.2`.
+  - *Rejected:* fixed threshold (150–175): broke lighter print.
+- **Photos stay raster:** `photo_mask` looks for filled mid-tones. A 9×9 erosion removes thin text strokes (otherwise light print counted as photo). Seeds grow to the whole connected figure including its labels, capped at 25% of the page.
+- *Rejected (compared with the owner): re-setting text in a font* (ClearScan-like). Recognised words set in Liberation Serif/Sans/Mono, face chosen by correlating the rendered word with the scan, per-line voting, fallback to tracing. Problems:
+  - OCR errors become visible errors (e.g. "5." → "5S.", superscript "²" → "””"),
+  - fake italics and bold, because the book's print is heavier than Liberation Serif and correlation preferred Bold,
+  - a mix of two looks where some words fall back to tracing.
+
+  The owner judged tracing "clearly better".
+- *Rejected: dewarping camera photos* (`page-dewarp`). It badly distorted raw spread photos. Flattening is left to the app (vFlat does it well); the script assumes flat pages.
+
+## Known limitations
+
+- Quality is limited by the source (~220 dpi). Very thin serifs can round off slightly with `--vector`.
+- OCR of handwritten-style figure labels puts junk characters in the text layer (invisible, but found by search and copy).
+- If the app's PDF has its own OCR layer (vFlat sometimes adds one on the first pages), the script ignores it and takes only the page image.
+- In `night` mode photos show as negatives (the palette inverts brightness).
+- Without `--layout`/`--canvas`, the canvas is per run. With a fixed canvas, larger pages are scaled down (with a warning).
+- `photo_mask` is a heuristic: dark, dense diagrams or tables with a gray background can be taken for photos (they stay raster, which is safe).
+- Size: ~0.5 MB per page lossless, ~0.75 MB with `--vector`.
+
+## Backlog (by priority)
+
+1. **Split output:** `--split-every N` / `--split-by-chapter` (chapter starts can come from `find_headings`).
+2. **Photos in night mode without the negative:** a separate image in the normal palette for `photo_mask` areas.
+3. **Hand-corrected bookmarks:** write the detected headings to a file and read back an edited list.
+4. **Less junk OCR in drawings:** skip low-confidence words inside `photo_mask` or figure areas.
+5. **Speed:** build the PDF in parallel chunks and merge them with pikepdf.
+6. **`pyproject.toml`** with a `bookscan-pdf = bookscan_pdf:main` entry point, optionally published as a package.
+
+## Verifying changes
+
+- Needs `tesseract` (with `eng`) and `potrace` in `PATH`, plus `pip install -r requirements.txt pytest`.
+- `python -m pytest -q tests` (~11 s): end-to-end on a synthetic scan. Covers every mode and `--vector`, and checks page count, equal page sizes, the Indexed palette, the OCR layer, vector curves in the mode's text colour, nested bookmarks, page labels, `--layout` and `--canvas`. CI runs the same test (`.github/workflows/test.yml`).
+- The repo uses the SHA-256 git object format, which `actions/checkout` can't fetch, so CI checks out with plain git.
+- Visually: `pdftoppm -r 300 -f 1 -l 1 -png result.pdf preview`, then zoom in on letter edges (soft in raster mode, smooth with `--vector`), the gutter shadow (gone) and headers (same height on every page).
+- Text selection: temporarily change `setTextRenderMode(3)` to `0` in `build_pdf` to see the OCR layer drawn over the scan.
+- **Test only with synthetic data, or with scans the owner provides locally that never go into the repo.**
