@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
 Generates a SYNTHETIC "phone scan" PDF for testing (no copyrighted material):
-original text set in Liberation/DejaVu fonts, a line-art figure and a "photo"
-(noise texture), then scan defects are simulated: gray paper, gutter shadow,
+original text set in Liberation/DejaVu fonts, numbered chapter/section headings,
+a line-art figure and a "photo" (noise texture), then scan defects are simulated: gray paper, gutter shadow,
 uneven light, blur, noise, a dark page-edge line, JPEG compression.
 
 usage: python tests/make_synthetic_scan.py out.pdf [--pages 4]
 """
-import argparse, glob, io, os, random
+import argparse, glob, io, random
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -48,23 +48,38 @@ def wrap(draw, text, f, width):
         lines.append(cur)
     return lines
 
-def make_page(num, W=1700, H=2300, seed=0):
+CHAPTER = 7
+SECTIONS = ["Measuring things", "Power supplies", "Signal paths", "Noise and grounding",
+            "Logic levels", "Test equipment"]
+
+def make_page(num, idx, W=1700, H=2500, seed=0):
+    """One page of a synthetic chapter: running head, chapter title (first page only),
+    a numbered section heading, a numbered subsection on every other page, body text,
+    a short numbered list item, a line drawing and a "photo"."""
     rnd = random.Random(seed)
     im = Image.new("L", (W, H), 255); d = ImageDraw.Draw(im)
-    body, head, small = font(SERIF, 34), font(SANS, 38), font(SERIF, 26)
+    body, small = font(SERIF, 34), font(SERIF, 26)
     mx, y = 150, 120
     left = num % 2 == 0
+    # running head (page number + chapter name): must NOT become a bookmark
     d.text((mx if left else W - mx - 60, y), str(num), font=font(SANS, 30), fill=0)
     d.text((mx + 140 if left else W - mx - 500, y), "Synthetic Chapter", font=font(SANS, 30), fill=0)
     y += 90
-    d.text((mx, y), f"{num}.1  Measuring things", font=head, fill=0); y += 80
+    if idx == 0:
+        d.text((mx, y), f"{CHAPTER}  Synthetic Measurements", font=font(SANS, 64), fill=0); y += 130
+    d.text((mx, y), f"{CHAPTER}.{idx + 1}  {SECTIONS[idx % len(SECTIONS)]}", font=font(SANS, 44), fill=0)
+    y += 80
     for p in range(3):
+        if p == 1 and idx % 2 == 1:
+            y += 10
+            d.text((mx, y), f"{CHAPTER}.{idx + 1}.1  Practical notes", font=font(SANS, 36), fill=0); y += 66
         for line in wrap(d, TEXT, body, W - 2 * mx):
             d.text((mx, y), line, font=body, fill=rnd.choice([0, 20, 60]))  # uneven ink
             y += 46
         y += 30
-        if p == 0:  # line-art figure
-            x0, y0 = mx + 300, y + 20
+        if p == 0:  # numbered list item at body size: must NOT become a bookmark
+            d.text((mx + 40, y), "1. Check the supply first.", font=body, fill=0); y += 76
+            x0, y0 = mx + 300, y + 20                                       # line-art figure
             d.rectangle([x0, y0, x0 + 600, y0 + 260], outline=0, width=4)
             for k in range(6):
                 d.line([x0 + 50 + 90 * k, y0 + 40, x0 + 50 + 90 * k, y0 + 220], fill=0, width=3)
@@ -74,6 +89,7 @@ def make_page(num, W=1700, H=2300, seed=0):
             ph = (np.random.default_rng(seed).random((240, 420)) * 255).astype(np.uint8)
             ph = Image.fromarray(ph).resize((420, 240)).filter(ImageFilter.GaussianBlur(4))
             im.paste(ph, (W - mx - 420, y)); y += 280
+    assert y < H - 60, f"synthetic page overflows ({y} px)"
     return im
 
 def simulate_scan(page, seed=0, gutter_left=True):
@@ -98,7 +114,7 @@ def main():
     pages = []
     for i in range(a.pages):
         num = a.first + i
-        sc = simulate_scan(make_page(num, seed=i), seed=i, gutter_left=(num % 2 == 1))
+        sc = simulate_scan(make_page(num, i, seed=i), seed=i, gutter_left=(num % 2 == 1))
         buf = io.BytesIO(); sc.save(buf, "JPEG", quality=85); buf.seek(0)
         pages.append(Image.open(buf).convert("L"))
     pages[0].save(a.out, "PDF", save_all=True, append_images=pages[1:], resolution=200)

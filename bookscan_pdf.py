@@ -15,6 +15,10 @@ Steps for each page:
      (no re-encoding: sepia / gray / night / white)
   8. optionally (--vector): text and line art turned into vector outlines (potrace),
      sharp at any zoom; photos stay as images
+  9. bookmarks from numbered headings found by OCR, and page labels with the book's page numbers
+
+Pages are processed in parallel (--jobs). Use --layout FILE to give separately processed
+chapters exactly the same page size.
 
 Requirements:
   - Python 3.9+
@@ -31,13 +35,14 @@ Requirements:
 Examples:
   python bookscan_pdf.py scan.pdf --first-page 588 --mode all
   python bookscan_pdf.py scan.pdf --first-page 588 --mode all --vector
+  python bookscan_pdf.py ch15.pdf --first-page 640 --layout book-layout.json
   python bookscan_pdf.py ch14_a.pdf ch14_b.pdf -o "ch14.pdf" --first-page 571 --mode sepia
   python bookscan_pdf.py photos/*.jpg --first-page 1 --mode night --dpi 300
   python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 """
-import argparse, glob, os, re, shutil, subprocess, sys, tempfile, warnings
+import argparse, glob, json, os, re, shutil, subprocess, sys, tempfile, time, warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 
 import cv2
 import numpy as np
@@ -58,26 +63,39 @@ MODES = {
 ALL_MODES = ["sepia", "gray", "night"]
 
 # ----------------------------------------------------------------------------- input
-def iter_inputs(paths, default_dpi):
-    """Yields (grayscale np.float32 0..1 image, dpi) one page at a time, in page order
-    (pages are never all held in memory: a 1000+ page book would need tens of GB)."""
+def list_inputs(paths):
+    """One (path, page index) per PDF page, (path, None) per image file, in page order."""
+    srcs = []
     for p in paths:
         if p.lower().endswith(".pdf"):
-            pdf = pikepdf.open(p)
-            for pg in pdf.pages:
-                imgs = list(pg.images.values())
-                if not imgs:
-                    print(f"  ! {p}: page without an image, skipping", file=sys.stderr); continue
-                best = max(imgs, key=lambda im: int(im.Width) * int(im.Height))   # largest image = the scan
-                pil = pikepdf.PdfImage(best).as_pil_image().convert("L")
-                mb = [float(v) for v in pg.mediabox]
-                pw_in = (mb[2] - mb[0]) / 72.0
-                dpi = pil.width / pw_in if pw_in > 0 else default_dpi
-                yield np.asarray(pil, np.float32) / 255.0, dpi
+            with pikepdf.open(p) as pdf:
+                srcs += [(p, i) for i in range(len(pdf.pages))]
         else:
-            pil = Image.open(p).convert("L")
-            dpi = pil.info.get("dpi", (default_dpi, default_dpi))[0] or default_dpi
-            yield np.asarray(pil, np.float32) / 255.0, float(dpi)
+            srcs.append((p, None))
+    return srcs
+
+_open_pdfs = {}                                 # per worker process: path -> open pikepdf.Pdf
+
+def load_page(src, default_dpi):
+    """(path, page index) -> (grayscale np.float32 0..1 image, dpi), or None for a page
+    without an image. Only one page is decoded at a time (a whole book would need tens of GB)."""
+    path, idx = src
+    if idx is None:
+        pil = Image.open(path).convert("L")
+        dpi = pil.info.get("dpi", (default_dpi, default_dpi))[0] or default_dpi
+        return np.asarray(pil, np.float32) / 255.0, float(dpi)
+    if path not in _open_pdfs:
+        _open_pdfs[path] = pikepdf.open(path)
+    pg = _open_pdfs[path].pages[idx]
+    imgs = list(pg.images.values())
+    if not imgs:
+        return None
+    best = max(imgs, key=lambda im: int(im.Width) * int(im.Height))   # largest image = the scan
+    pil = pikepdf.PdfImage(best).as_pil_image().convert("L")
+    mb = [float(v) for v in pg.mediabox]
+    pw_in = (mb[2] - mb[0]) / 72.0
+    dpi = pil.width / pw_in if pw_in > 0 else default_dpi
+    return np.asarray(pil, np.float32) / 255.0, dpi
 
 # ----------------------------------------------------------------------------- cleanup
 def _smoothstep(x, a, b):
@@ -150,6 +168,10 @@ def clean_page(g):
 def place_page(crop, num, W, H, mx=90, my=70):
     """Puts one cropped page on the common canvas (W x H = largest crop in the book);
     even pages aligned left, odd pages right, like in a book."""
+    if crop.shape[0] > H or crop.shape[1] > W:     # only with a fixed --layout/--canvas
+        f = min(H / crop.shape[0], W / crop.shape[1])
+        crop = cv2.resize(crop, (max(1, int(crop.shape[1] * f)), max(1, int(crop.shape[0] * f))),
+                          interpolation=cv2.INTER_AREA)
     cv = np.full((H + 2 * my, W + 2 * mx), 255, np.uint8)
     x = mx if num % 2 == 0 else mx + (W - crop.shape[1])
     cv[my:my + crop.shape[0], x:x + crop.shape[1]] = crop
@@ -194,12 +216,17 @@ def trace_page(img, dpi, fg_hex, pdf_path):
     os.remove(pbm)
     return pdf_path
 
-def add_vector_overlays(pdf_in, pdf_out, overlay_pdfs):
-    pdf = pikepdf.open(pdf_in)
+INK = pikepdf.Name("/BookscanInk")              # marks traced outlines, recoloured by apply_mode
+
+def add_vector_overlays(pdf, overlay_pdfs):
+    """Puts each potrace page (traced once, in black) over its page. Returns the opened overlay
+    PDFs, which must stay open until pdf is saved."""
+    srcs = []
     for page, ov in zip(pdf.pages, overlay_pdfs):
-        src = pikepdf.open(ov)
-        page.add_overlay(src.pages[0], pikepdf.Rectangle(*[float(v) for v in page.mediabox]))
-    pdf.save(pdf_out)
+        src = pikepdf.open(ov); srcs.append(src)
+        name = page.add_overlay(src.pages[0], pikepdf.Rectangle(*[float(v) for v in page.mediabox]))
+        page.Resources.XObject[name][INK] = True
+    return srcs
 
 # ----------------------------------------------------------------------------- OCR
 def run_ocr(png, base, dpi, lang):
@@ -224,6 +251,8 @@ def _find_font():
     sys.exit("No TTF font found (e.g. DejaVuSans.ttf). Install fonts-dejavu or set the path in _find_font().")
 
 FONT = "OCRSans"; ASC = 0.76
+LINES = ("//span[@class='ocr_line' or @class='ocr_caption' or "
+         "@class='ocr_header' or @class='ocr_textfloat']")
 
 def _tv(t, key):
     m = re.search(key + r" ([-\d. ]+)", t or "")
@@ -238,8 +267,7 @@ def build_pdf(out_pdf, pngs, hocrs, dpis):
         W, H = pb[2], pb[3]; k = 72.0 / dpi
         c.setPageSize((W * k, H * k))
         c.drawImage(png, 0, 0, W * k, H * k)
-        lines = doc.xpath("//span[@class='ocr_line' or @class='ocr_caption' or "
-                          "@class='ocr_header' or @class='ocr_textfloat']")
+        lines = doc.xpath(LINES)
         hs = sorted(_tv(l.get("title"), "bbox")[3] - _tv(l.get("title"), "bbox")[1] for l in lines) or [30]
         med_h = hs[len(hs) // 2]
         for line in lines:
@@ -284,9 +312,101 @@ def build_pdf(out_pdf, pngs, hocrs, dpis):
         c.showPage()
     c.save()
 
+# ----------------------------------------------------------------------------- bookmarks
+HEAD_NUM = re.compile(r"^(\d{1,3}[A-Z]{0,2}(?:\.\d{1,3})*)\.?\s+(.+)$")   # 7 / 7.2 / 14L.1.1
+
+def _hocr_lines(hocr):
+    out = []
+    for line in lxml_html.parse(hocr).xpath(LINES):
+        words, confs = [], []
+        for wd in line.xpath(".//span[@class='ocrx_word']"):
+            w = "".join(wd.text_content().split())
+            if w:
+                words.append(w); confs.append((_tv(wd.get("title"), "x_wconf") or [0])[0])
+        if not words:
+            continue
+        t = line.get("title"); lb = _tv(t, "bbox"); xs = _tv(t, "x_size")
+        out.append(dict(text=" ".join(words), n=len(words), conf=sum(confs) / len(confs), top=lb[1],
+                        width=lb[2] - lb[0], size=xs[0] if xs else lb[3] - lb[1]))
+    out.sort(key=lambda l: l["top"])
+    return out
+
+def find_headings(hocrs):
+    """Chapter/section headings from the OCR: [{page, level, title, top (px)}], in reading order.
+    A heading is a numbered line (7 / 7.2 / 7.2.1, level = depth of the number) followed by a
+    capitalised title, that is larger than body text (chapter numbers: clearly larger) or, for
+    sections, shorter than a text line; or a very large unnumbered line (e.g. "Index").
+    Running heads (the same title as the top line of several pages) are ignored."""
+    pages = [_hocr_lines(h) for h in hocrs]
+    body = [l for ls in pages for l in ls if l["n"] >= 6 and l["conf"] >= 60]
+    if len(body) < 5:
+        return []
+    size = float(np.median([l["size"] for l in body]))
+    col = float(np.percentile([l["width"] for l in body], 90))
+    cands = []
+    for pi, ls in enumerate(pages):
+        for li, l in enumerate(ls):
+            if l["conf"] < 60 or l["n"] > 14:
+                continue
+            rel = l["size"] / size
+            m = HEAD_NUM.match(l["text"])
+            if m:
+                num, title = m.group(1), m.group(2)
+                if not re.match(r"[A-Z][A-Za-z]", title) or sum(ch.isalpha() for ch in title) < 3:
+                    continue
+                level = num.count(".") + 1
+                ok = rel >= 1.2 if level == 1 else (rel >= 1.1 or l["width"] < 0.6 * col)
+                text = f"{num} {title}"
+            else:
+                num, title, text, level = None, l["text"], l["text"], 1
+                letters = sum(ch.isalpha() for ch in title)
+                ok = rel >= 1.5 and l["n"] <= 8 and letters >= 3 and letters >= 0.7 * len(title.replace(" ", ""))
+            if ok:
+                cands.append(dict(page=pi, level=level, title=text, top=l["top"], num=num, first=li == 0,
+                                  key=re.sub(r"[\W\d_]+", " ", title).lower().strip()))
+    # numbered headings share their chapter number with at least one other heading
+    # (drops stray matches such as "2.5 Volts" in a table or a drawing)
+    chap = {}
+    for c in cands:
+        if c["num"]:
+            chap.setdefault(c["num"].split(".")[0], []).append(c)
+    tops = {}
+    for c in cands:
+        if c["first"]:
+            tops[c["key"]] = tops.get(c["key"], 0) + 1
+    out, seen = [], set()
+    for c in cands:
+        if c["num"] and len(chap[c["num"].split(".")[0]]) < 2:
+            continue
+        if (c["first"] and tops[c["key"]] >= 2) or c["title"] in seen:
+            continue
+        seen.add(c["title"]); out.append(c)
+    return out
+
+def add_navigation(pdf, headings, first_page, dpi):
+    """Bookmarks (nested by heading level, each opening at its heading) and page labels,
+    so that viewers show the book's page numbers."""
+    if first_page >= 1:
+        pdf.Root.PageLabels = pdf.make_indirect(pikepdf.Dictionary(Nums=pikepdf.Array(
+            [0, pikepdf.Dictionary(S=pikepdf.Name.D, St=first_page)])))
+    if not headings:
+        return
+    k = 72.0 / dpi
+    with pdf.open_outline() as outline:
+        stack = []                                   # (level, OutlineItem)
+        for h in headings:
+            page_h = float(pdf.pages[h["page"]].mediabox[3])
+            item = pikepdf.OutlineItem(h["title"], h["page"], pikepdf.PageLocation.XYZ,
+                                       left=0, top=min(page_h, page_h - h["top"] * k + 12))
+            while stack and stack[-1][0] >= h["level"]:
+                stack.pop()
+            (stack[-1][1].children if stack else outline.root).append(item)
+            stack.append((h["level"], item))
+
 # ----------------------------------------------------------------------------- colour mode
 def apply_mode(src_pdf, dst_pdf, bg_hex, fg_hex):
-    """Swaps DeviceGray for an Indexed palette: paper->bg, ink->fg. Image data are unchanged."""
+    """Swaps DeviceGray for an Indexed palette: paper->bg, ink->fg. Image data are unchanged.
+    Traced outlines (--vector) get the text colour."""
     if bg_hex.upper() == "FFFFFF" and fg_hex == "000000":
         shutil.copyfile(src_pdf, dst_pdf); return
     bg = [int(bg_hex[i:i + 2], 16) for i in (0, 2, 4)]; fg = [int(fg_hex[i:i + 2], 16) for i in (0, 2, 4)]
@@ -294,6 +414,7 @@ def apply_mode(src_pdf, dst_pdf, bg_hex, fg_hex):
     for v in range(256):
         t = v / 255.0
         lut += bytes(round(fg[ch] + (bg[ch] - fg[ch]) * t) for ch in range(3))
+    ink_op = ("%.3f %.3f %.3f rg" % tuple(v / 255 for v in fg)).encode()
     pdf = pikepdf.open(src_pdf)
     cs = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 255, pikepdf.String(bytes(lut))])
     seen = set()
@@ -304,10 +425,87 @@ def apply_mode(src_pdf, dst_pdf, bg_hex, fg_hex):
             if xo.get("/Subtype") == pikepdf.Name.Image and xo.get("/ColorSpace") == pikepdf.Name.DeviceGray:
                 xo.ColorSpace = cs
             elif xo.get("/Subtype") == pikepdf.Name.Form:
+                if xo.get(INK):
+                    # potrace sets its fill colour once: "0 g" for black, "r g b rg" otherwise
+                    xo.write(re.sub(rb"(?m)^(?:[\d.]+ [\d.]+ [\d.]+ rg|[\d.]+ g)$", ink_op, xo.read_bytes()))
                 fix(xo.get("/Resources", {}).get("/XObject", {}))
     for page in pdf.pages:
         fix(page.Resources.get("/XObject", {}))
     pdf.save(dst_pdf)
+
+# ----------------------------------------------------------------------------- parallel work
+# Top-level functions: they run in worker processes (--jobs), one page per call.
+
+def _clean_task(job):
+    src, default_dpi, crop_png = job
+    r = load_page(src, default_dpi)
+    if r is None:
+        return None
+    g, dpi = r
+    c = clean_page(g)
+    Image.fromarray(c).save(crop_png, compress_level=1)            # short-lived: fast, not small
+    return c.shape, dpi
+
+def _page_task(job):
+    """Places one cropped page on the canvas, OCRs it and (--vector) splits and traces it."""
+    crop_png, num, W, H, dpi, base, lang, vector = job
+    crop = np.asarray(Image.open(crop_png))
+    fitted = crop.shape[0] > H or crop.shape[1] > W
+    im = place_page(crop, num, W, H)
+    os.remove(crop_png)
+    png = base + ".png"
+    Image.fromarray(im).save(png, dpi=(dpi, dpi), optimize=True)
+    if lang:
+        hocr = run_ocr(png, base, dpi, lang)
+    else:
+        hocr = base + ".hocr"
+        with open(hocr, "w") as f:
+            f.write(f"<html><body><div class='ocr_page' title='bbox 0 0 {im.shape[1]} {im.shape[0]}'>"
+                    "</div></body></html>")
+    draw, vec = png, None
+    if vector:
+        pm = photo_mask(im)
+        ras = np.full_like(im, 255); ras[pm > 0] = im[pm > 0]      # only photos stay raster
+        draw = base + "_raster.png"; Image.fromarray(ras).save(draw, optimize=True)
+        v = im.copy(); v[pm > 0] = 255
+        vec = trace_page(v, dpi, "000000", base + "_vec.pdf")      # black; apply_mode recolours it
+    return draw, hocr, vec, fitted
+
+def _mode_task(job):
+    apply_mode(*job)
+    return job[1]
+
+# ----------------------------------------------------------------------------- layout
+def parse_canvas(text):
+    m = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*(?:@\s*([\d.]+))?\s*", text)
+    if not m:
+        sys.exit(f"--canvas: expected WxH or WxH@DPI (e.g. 1500x2100@220), got {text!r}")
+    return int(m.group(1)), int(m.group(2)), float(m.group(3)) if m.group(3) else None
+
+def resolve_layout(a, shapes, src_dpis):
+    """Canvas (content area in px) and DPI: from --canvas, from an existing --layout file, or from
+    this run (largest crop, median DPI). A new --layout file is written with the values used."""
+    W, H = max(s[1] for s in shapes), max(s[0] for s in shapes)
+    dpi = float(np.median(src_dpis))
+    source = "this run"
+    if a.canvas:
+        if a.layout and os.path.exists(a.layout):
+            sys.exit("Use either --canvas or an existing --layout file, not both.")
+        W, H, d = parse_canvas(a.canvas)
+        dpi = d or dpi; source = "--canvas"
+    elif a.layout and os.path.exists(a.layout):
+        with open(a.layout) as f:
+            lay = json.load(f)
+        W, H, dpi = int(lay["canvas_width"]), int(lay["canvas_height"]), float(lay["dpi"])
+        source = a.layout
+    if a.layout and not os.path.exists(a.layout):
+        with open(a.layout, "w") as f:
+            json.dump({"canvas_width": W, "canvas_height": H, "dpi": round(dpi, 3),
+                       "note": "bookscan_pdf.py --layout: page canvas (px, without margins) and DPI "
+                               "shared by all runs that use this file"}, f, indent=2)
+            f.write("\n")
+        source += f", saved to {a.layout}"
+    return W, H, dpi, source
 
 # ----------------------------------------------------------------------------- main
 def main():
@@ -322,8 +520,13 @@ def main():
     ap.add_argument("--dpi", type=float, default=220, help="DPI for images without that information (default 220)")
     ap.add_argument("--lang", default="eng", help="OCR language(s) for Tesseract, e.g. eng or eng+pol")
     ap.add_argument("--vector", action="store_true", help="text and line art as vector outlines (needs potrace)")
-    ap.add_argument("--no-ocr", action="store_true", help="skip OCR (no text layer)")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="number of parallel OCR jobs")
+    ap.add_argument("--no-ocr", action="store_true", help="skip OCR (no text layer, no bookmarks)")
+    ap.add_argument("--no-bookmarks", action="store_true", help="don't add bookmarks for detected headings")
+    ap.add_argument("--layout", metavar="FILE",
+                    help="page size shared between runs: written by the first run, reused by later ones")
+    ap.add_argument("--canvas", metavar="WxH[@DPI]",
+                    help="fixed canvas (content area in px, without margins), e.g. 1500x2100@220")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="number of parallel jobs (default: CPUs)")
     ap.add_argument("--keep-temp", action="store_true", help="keep the temporary folder with the PNGs")
     a = ap.parse_args()
 
@@ -333,72 +536,84 @@ def main():
         sys.exit("potrace not found in PATH (needed for --vector, see the requirements at the top of the file).")
     if a.mode == "custom" and not (a.bg and a.fg):
         sys.exit("--mode custom needs --bg and --fg (hex, e.g. --bg 2B2520 --fg E8DCC8)")
+    if a.canvas:
+        parse_canvas(a.canvas)
     base_out = a.output or os.path.splitext(a.inputs[0])[0] + "_clean.pdf"
+    jobs = max(1, a.jobs)
     tmp = tempfile.mkdtemp(prefix="bookscan_")
+    t0 = time.time()
+    def done(t):
+        print(f"\r    done in {time.time() - t:.1f} s" + " " * 20)
+        return time.time()
     try:
-        print("1/4 + 2/4 Loading and cleaning pages (one at a time)...")
-        crop_files, shapes, src_dpis = [], [], []
-        for i, (g, dpi) in enumerate(iter_inputs(a.inputs, a.dpi)):
-            c = clean_page(g); del g
-            cf = os.path.join(tmp, f"crop{i:05d}.png"); Image.fromarray(c).save(cf)
-            crop_files.append(cf); shapes.append(c.shape); src_dpis.append(dpi)
-            print(f"    page {i + 1}", end="\r")
-        if not crop_files:
-            sys.exit("No pages to process.")
-        # one DPI for the whole book -> every PDF page has the same physical size
-        med_dpi = float(np.median(src_dpis))
-        dpis = [med_dpi] * len(crop_files)
-        W = max(s[1] for s in shapes); H = max(s[0] for s in shapes)
-        pngs = []
-        for k, cf in enumerate(crop_files):
-            im = place_page(np.asarray(Image.open(cf)), a.first_page + k, W, H)
-            p = os.path.join(tmp, f"p{a.first_page + k:05d}.png")
-            Image.fromarray(im).save(p, dpi=(med_dpi, med_dpi), optimize=True); pngs.append(p)
-            os.remove(cf)
-        print("\n3/4 OCR..." if not a.no_ocr else "\n3/4 OCR skipped")
-        if a.no_ocr:
-            hocrs = []
-            for p, d in zip(pngs, dpis):
-                im = np.asarray(Image.open(p))
-                hp = p[:-4] + ".hocr"
-                with open(hp, "w") as f:
-                    f.write(f"<html><body><div class='ocr_page' title='bbox 0 0 {im.shape[1]} {im.shape[0]}'></div></body></html>")
-                hocrs.append(hp)
-        else:
-            with ThreadPoolExecutor(max_workers=a.jobs) as ex:
-                hocrs = list(ex.map(lambda pd: run_ocr(pd[0], pd[0][:-4], pd[1], a.lang), zip(pngs, dpis)))
-        print("4/4 Building PDF..." + (" (vector)" if a.vector else ""))
-        master = os.path.join(tmp, "master.pdf")
-        draw_pngs, vec_files = pngs, []
-        if a.vector:
-            draw_pngs = []
-            for p in pngs:
-                im = np.asarray(Image.open(p))
-                pm = photo_mask(im)
-                ras = np.full_like(im, 255); ras[pm > 0] = im[pm > 0]      # only photos stay raster
-                vec = im.copy(); vec[pm > 0] = 255
-                rp = p[:-4] + "_raster.png"; Image.fromarray(ras).save(rp, optimize=True)
-                vp = p[:-4] + "_vec.png"; Image.fromarray(vec).save(vp)
-                draw_pngs.append(rp); vec_files.append(vp)
-        build_pdf(master, draw_pngs, hocrs, dpis)
-        if a.mode == "all":
-            targets = [(m, MODES[m]) for m in ALL_MODES]
-        elif a.mode == "custom":
-            targets = [("custom", (a.bg.lstrip("#"), a.fg.lstrip("#")))]
-        else:
-            targets = [(a.mode, MODES[a.mode])]
-        stem, ext = os.path.splitext(base_out)
-        for name, (bgc, fgc) in targets:
-            out = f"{stem} {name}{ext}" if len(targets) > 1 else base_out
-            if a.vector:
-                tinted = os.path.join(tmp, f"tinted_{name}.pdf")
-                apply_mode(master, tinted, bgc, fgc)
-                ovs = [trace_page(np.asarray(Image.open(v)), dpis[i], fgc, os.path.join(tmp, f"vec_{name}_{i:05d}.pdf"))
-                       for i, v in enumerate(vec_files)]
-                add_vector_overlays(tinted, out, ovs)
+        with ProcessPoolExecutor(max_workers=jobs) as ex:
+            srcs = list_inputs(a.inputs)
+            print(f"1/4 Loading and cleaning {len(srcs)} pages ({jobs} parallel jobs)...")
+            tasks = [(src, a.dpi, os.path.join(tmp, f"crop{i:05d}.png")) for i, src in enumerate(srcs)]
+            crop_files, shapes, src_dpis = [], [], []
+            for i, (task, r) in enumerate(zip(tasks, ex.map(_clean_task, tasks))):
+                if r is None:
+                    print(f"\n  ! {task[0][0]}: page {task[0][1] + 1} has no image, skipping", file=sys.stderr)
+                    continue
+                crop_files.append(task[2]); shapes.append(r[0]); src_dpis.append(r[1])
+                print(f"    page {i + 1}/{len(srcs)}", end="\r")
+            if not crop_files:
+                sys.exit("No pages to process.")
+            t = done(t0)
+
+            # one canvas and one DPI for the whole book -> every PDF page has the same size
+            W, H, dpi, source = resolve_layout(a, shapes, src_dpis)
+            n = len(crop_files)
+            print(f"2/4 Page layout{'' if a.no_ocr else ', OCR'}{', tracing' if a.vector else ''}...")
+            tasks = [(cf, a.first_page + k, W, H, dpi, os.path.join(tmp, f"p{a.first_page + k:05d}"),
+                      None if a.no_ocr else a.lang, a.vector) for k, cf in enumerate(crop_files)]
+            draws, hocrs, vecs, fitted = [], [], [], []
+            for k, (d, h, v, f) in enumerate(ex.map(_page_task, tasks)):
+                draws.append(d); hocrs.append(h); vecs.append(v)
+                if f:
+                    fitted.append(a.first_page + k)
+                print(f"    page {k + 1}/{n}", end="\r")
+            t = done(t)
+            if fitted:
+                print(f"  ! {len(fitted)} page(s) larger than the fixed canvas were scaled down to fit: "
+                      f"{', '.join(map(str, fitted[:20]))}{' ...' if len(fitted) > 20 else ''}\n"
+                      f"    (make the canvas larger in {a.layout or '--canvas'} if their text looks smaller)",
+                      file=sys.stderr)
+
+            print("3/4 Building PDF" + (" (vector)" if a.vector else "") +
+                  ("" if a.no_ocr or a.no_bookmarks else ", bookmarks") + "...")
+            raw = os.path.join(tmp, "raw.pdf")
+            build_pdf(raw, draws, hocrs, [dpi] * n)
+            headings = [] if a.no_ocr or a.no_bookmarks else find_headings(hocrs)
+            master = os.path.join(tmp, "master.pdf")
+            with pikepdf.open(raw) as pdf:
+                keep = add_vector_overlays(pdf, vecs) if a.vector else []
+                add_navigation(pdf, headings, a.first_page, dpi)
+                pdf.save(master)
+                for src in keep:
+                    src.close()
+            for h in headings:
+                print(f"    {'  ' * (h['level'] - 1)}{h['title']}  (p. {a.first_page + h['page']})")
+            if not (a.no_ocr or a.no_bookmarks) and not headings:
+                print("    no headings found")
+            t = done(t)
+
+            if a.mode == "all":
+                targets = [(m, MODES[m]) for m in ALL_MODES]
+            elif a.mode == "custom":
+                targets = [("custom", (a.bg.lstrip("#"), a.fg.lstrip("#")))]
             else:
-                apply_mode(master, out, bgc, fgc)
-            print(f"    -> {out}")
+                targets = [(a.mode, MODES[a.mode])]
+            stem, ext = os.path.splitext(base_out)
+            print("4/4 Writing " + ", ".join(name for name, _ in targets) + "...")
+            mode_jobs = [(master, f"{stem} {name}{ext}" if len(targets) > 1 else base_out, bgc, fgc)
+                         for name, (bgc, fgc) in targets]
+            for out in ex.map(_mode_task, mode_jobs):
+                print(f"    -> {out}")
+            done(t)
+        print(f"Layout: canvas {W}x{H} px at {dpi:.1f} dpi ({source}); "
+              f"to match it in other runs: --canvas {W}x{H}@{dpi:.1f}")
+        print(f"Total {time.time() - t0:.1f} s for {n} pages.")
     finally:
         if a.keep_temp:
             print("temporary files:", tmp)

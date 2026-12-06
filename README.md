@@ -14,6 +14,9 @@ The input is typically the PDF exported by a book-scanning app (e.g. vFlat, whic
 6. **OCR text layer** (Tesseract). Invisible text is placed *letter by letter* over the glyphs, so selection and search hit the right characters.
 7. **Lossless storage and colour.** Pages are stored lossless (Flate). The colour mode is applied through an indexed palette, so the image is never re-encoded.
 8. **Optional `--vector`.** Text and line art become vector outlines traced from the scan (potrace). Photos stay as images.
+9. **Bookmarks and page numbers.** Numbered headings found by OCR (`7`, `7.2`, `7.2.1`, `14L.1.1`) become nested bookmarks that open at the heading. Page labels make viewers show the book's page numbers.
+
+Pages are processed in parallel, one worker per CPU core by default.
 
 ## Install
 
@@ -41,6 +44,11 @@ python bookscan_pdf.py scan.pdf --first-page 588 --mode all
 # the same with vector text
 python bookscan_pdf.py scan.pdf --first-page 588 --mode all --vector
 
+# a book chapter by chapter, all with exactly the same page size:
+# the first run writes book-layout.json, later runs reuse it
+python bookscan_pdf.py ch14.pdf --first-page 571 --layout book-layout.json
+python bookscan_pdf.py ch15.pdf --first-page 640 --layout book-layout.json
+
 # several app exports in page order, one mode
 python bookscan_pdf.py ch14_a.pdf ch14_b.pdf -o "ch14.pdf" --first-page 571 --mode sepia
 
@@ -60,8 +68,11 @@ python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 | `--bg`, `--fg` | Hex colours for `--mode custom` |
 | `--lang` | Tesseract language(s), e.g. `eng` or `eng+pol` |
 | `--dpi` | DPI for images without that information (default 220). It is read automatically from PDFs. |
-| `--no-ocr` | Skip OCR (no text layer) |
-| `--jobs` | Parallel OCR processes (default: CPU count) |
+| `--layout FILE` | Page size shared between runs. If FILE doesn't exist, it is written with this run's canvas and DPI; if it exists, its values are used. |
+| `--canvas WxH[@DPI]` | Fixed canvas: the content area in pixels, without margins, e.g. `1500x2100@220`. Each run prints the value it used. |
+| `--no-bookmarks` | Don't add bookmarks for detected headings |
+| `--no-ocr` | Skip OCR (no text layer, no bookmarks) |
+| `--jobs` | Parallel jobs (default: CPU count) |
 | `--keep-temp` | Keep the temporary folder with the processed PNG pages |
 
 Colour presets:
@@ -72,9 +83,17 @@ Colour presets:
 | gray | `#E6E6E3` | `#1E1E1E` |
 | night | `#1C1C1E` | `#C8C8C4` |
 
+### Bookmarks
+
+A line becomes a bookmark when it starts with a section number followed by a capitalised title, and it is either larger than the body text or (for `7.2`-style numbers) much shorter than a full text line. A chapter number alone (`7 Title`) must be clearly larger than body text, so numbered list items don't match. Very large unnumbered lines (e.g. `Index`) become top-level bookmarks. Running heads, the same title at the top of several pages, are skipped. The detected headings are printed during the run, so you can check them.
+
+### Page size across runs
+
+Every page of one run has the same size: the canvas is the largest cropped page of the run. Separate runs can differ slightly, so give all chapters of a book the same `--layout` file. If a later chapter has a page larger than the saved canvas, that page is scaled down to fit and a warning lists it. You can then edit the canvas size in the JSON file and rerun the chapters.
+
 ### Tips
 
-- Process a whole book chapter by chapter. Lossless pages are about 0.5 MB each, or about 0.75 MB with `--vector`.
+- Process a whole book chapter by chapter, with one `--layout` file. Lossless pages are about 0.5 MB each, or about 0.75 MB with `--vector`.
 - Don't combine `night` with a reader app's own night/invert mode, because inverting brings the light background back.
 - In `night`, photos show as negatives, while line drawings look fine.
 - Scan quality matters most. Even lighting, a flat page and the app's highest resolution give the best result.
@@ -85,7 +104,7 @@ Colour presets:
 python -m pytest -q tests      # or: python tests/test_smoke.py
 ```
 
-The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It then runs every mode, with and without `--vector`. No copyrighted material is used or stored.
+The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. No copyrighted material is used or stored.
 
 ## Copyright
 
