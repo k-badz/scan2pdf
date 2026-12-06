@@ -54,10 +54,11 @@ def outline_of(path):
 
 def check_bookmarks(path):
     ol = outline_of(path)
-    nums = {re.match(r"[\d.]+", t).group(0): (d, pg) for d, t, pg in ol if re.match(r"\d", t)}
-    # synthetic chapter 7: title on page 0, sections 7.1-7.4 (one per page), 7.2.1 and 7.4.1
-    expect = {"7": (0, 0), "7.1": (1, 0), "7.2": (1, 1), "7.2.1": (2, 1), "7.3": (1, 2), "7.4": (1, 3),
-              "7.4.1": (2, 3)}
+    nums = [(re.match(r"[\d.]+", t).group(0), d, pg) for d, t, pg in ol]
+    # synthetic chapter 7: title on page 0, sections 7.1-7.4 (one per page), 7.2.1 and 7.4.1;
+    # the running heads on odd pages repeat the section heading and must not add bookmarks
+    expect = [("7", 0, 0), ("7.1", 1, 0), ("7.2", 1, 1), ("7.2.1", 2, 1), ("7.3", 1, 2), ("7.4", 1, 3),
+              ("7.4.1", 2, 3)]
     assert nums == expect, f"{path}: bookmarks {ol}"
     assert not any("Synthetic Chapter" in t or "Check the supply" in t for _, t, _ in ol), ol
     with pikepdf.open(path) as pdf:

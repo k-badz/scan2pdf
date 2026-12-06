@@ -88,8 +88,8 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 - Detection uses hOCR only (`x_size`, line width, `x_wconf`). Tesseract's LSTM engine reports no font face or weight.
 - Subsection headings are often body-sized (e.g. bold), so for dotted numbers a short line (< 0.6 of the column width) is enough. A bare chapter number (`7 Title`) must be clearly larger (≥ 1.2×) so numbered list items don't match.
 - A number must share its chapter number with another heading (drops e.g. "2.5 Volts" in a table), and the title must start with a capital letter and have ≥ 3 letters.
-- Running heads: the same title (digits ignored) as the first line on ≥ 2 pages is skipped.
-- **Not yet tried on the real book.** Thresholds may need tuning after the first chapter.
+- Running heads: a candidate among the top 3 lines that carries the page's own number (`14L.1 Setup 589` on page 589), or sits at the same height as a line that does (OCR sometimes splits the number off), is skipped. So is the same title (digits ignored) as the first line on ≥ 2 pages. The page-number rule is needed because OCR reads the same running head differently on different pages ("Set up" / "Setup"). The real heading right below a running head must survive; the synthetic odd pages test exactly that.
+- Checked on a 4-page real scan from the owner: all section headings found, no running heads. Thresholds may still need tuning on other chapters.
 
 ### Vectorisation (`--vector`)
 

@@ -61,9 +61,14 @@ def make_page(num, idx, W=1700, H=2500, seed=0):
     body, small = font(SERIF, 34), font(SERIF, 26)
     mx, y = 150, 120
     left = num % 2 == 0
-    # running head (page number + chapter name): must NOT become a bookmark
+    # running heads must NOT become bookmarks: page number + chapter name on even pages,
+    # current section (same text as its heading below) + page number on odd pages
     d.text((mx if left else W - mx - 60, y), str(num), font=font(SANS, 30), fill=0)
-    d.text((mx + 140 if left else W - mx - 500, y), "Synthetic Chapter", font=font(SANS, 30), fill=0)
+    if left:
+        d.text((mx + 140, y), "Synthetic Chapter", font=font(SANS, 30), fill=0)
+    else:
+        d.text((W - mx - 560, y), f"{CHAPTER}.{idx + 1}  {SECTIONS[idx % len(SECTIONS)]}",
+               font=font(SANS, 30), fill=0)
     y += 90
     if idx == 0:
         d.text((mx, y), f"{CHAPTER}  Synthetic Measurements", font=font(SANS, 64), fill=0); y += 130

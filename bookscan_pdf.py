@@ -326,17 +326,19 @@ def _hocr_lines(hocr):
         if not words:
             continue
         t = line.get("title"); lb = _tv(t, "bbox"); xs = _tv(t, "x_size")
-        out.append(dict(text=" ".join(words), n=len(words), conf=sum(confs) / len(confs), top=lb[1],
+        out.append(dict(text=" ".join(words), n=len(words), conf=sum(confs) / len(confs), top=lb[1], bottom=lb[3],
                         width=lb[2] - lb[0], size=xs[0] if xs else lb[3] - lb[1]))
     out.sort(key=lambda l: l["top"])
     return out
 
-def find_headings(hocrs):
+def find_headings(hocrs, first_page=1):
     """Chapter/section headings from the OCR: [{page, level, title, top (px)}], in reading order.
     A heading is a numbered line (7 / 7.2 / 7.2.1, level = depth of the number) followed by a
     capitalised title, that is larger than body text (chapter numbers: clearly larger) or, for
     sections, shorter than a text line; or a very large unnumbered line (e.g. "Index").
-    Running heads (the same title as the top line of several pages) are ignored."""
+    Running heads are ignored: a candidate among the top lines of a page that carries the page's
+    own number (e.g. "14L.1 Setup 589" on page 589, also when OCR splits the number off into a
+    line at the same height), or the same title as the top line of several pages."""
     pages = [_hocr_lines(h) for h in hocrs]
     body = [l for ls in pages for l in ls if l["n"] >= 6 and l["conf"] >= 60]
     if len(body) < 5:
@@ -345,6 +347,9 @@ def find_headings(hocrs):
     col = float(np.percentile([l["width"] for l in body], 90))
     cands = []
     for pi, ls in enumerate(pages):
+        folio = str(first_page + pi)
+        def has_folio(line, own=None):          # own: the heading's number, not a page number
+            return folio in [t for t in line["text"].split() if t != own]
         for li, l in enumerate(ls):
             if l["conf"] < 60 or l["n"] > 14:
                 continue
@@ -361,6 +366,10 @@ def find_headings(hocrs):
                 num, title, text, level = None, l["text"], l["text"], 1
                 letters = sum(ch.isalpha() for ch in title)
                 ok = rel >= 1.5 and l["n"] <= 8 and letters >= 3 and letters >= 0.7 * len(title.replace(" ", ""))
+            if ok and li < 3 and (has_folio(l, num) or any(
+                    x is not l and has_folio(x) and x["top"] < l["bottom"] and l["top"] < x["bottom"]
+                    for x in ls[:3])):
+                continue                                                  # running head
             if ok:
                 cands.append(dict(page=pi, level=level, title=text, top=l["top"], num=num, first=li == 0,
                                   key=re.sub(r"[\W\d_]+", " ", title).lower().strip()))
@@ -584,7 +593,7 @@ def main():
                   ("" if a.no_ocr or a.no_bookmarks else ", bookmarks") + "...")
             raw = os.path.join(tmp, "raw.pdf")
             build_pdf(raw, draws, hocrs, [dpi] * n)
-            headings = [] if a.no_ocr or a.no_bookmarks else find_headings(hocrs)
+            headings = [] if a.no_ocr or a.no_bookmarks else find_headings(hocrs, a.first_page)
             master = os.path.join(tmp, "master.pdf")
             with pikepdf.open(raw) as pdf:
                 keep = add_vector_overlays(pdf, vecs) if a.vector else []
