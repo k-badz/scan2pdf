@@ -5,7 +5,9 @@ Run:  python tests/test_smoke.py     (or: python -m pytest tests)
 Needs tesseract in PATH; the --vector part also needs potrace (skipped if missing).
 """
 import json, os, re, shutil, subprocess, sys, tempfile
+import numpy as np
 import pikepdf
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -65,6 +67,11 @@ def check_bookmarks(path):
         labels = pdf.Root.PageLabels.Nums
         assert int(labels[0]) == 0 and int(labels[1].St) == 10, f"{path}: page labels {labels}"
 
+def render_page1(path):
+    subprocess.run(["pdftoppm", "-r", "100", "-f", "1", "-l", "1", "-gray", "-singlefile", path, path[:-4]],
+                   check=True)
+    return np.asarray(Image.open(path[:-4] + ".pgm")).astype(int)
+
 def text_of(path):
     if shutil.which("pdftotext"):
         return subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True).stdout
@@ -115,6 +122,22 @@ def test_all():
                  if x.get("/Subtype") == pikepdf.Name.Form))
             assert b" c" in content or b" c\n" in content, "no vector curves found on page 1"
             assert b"0.784 0.784 0.769 rg" in content, "vector outlines are not in the night text colour"
+
+            # experimental --glyph-reuse: repeated letters drawn from shared templates, looking the same
+            gr = os.path.join(tmp, "gr.pdf")
+            out = run(SCRIPT, scan, "-o", gr, "--first-page", "10", "--mode", "night", "--vector",
+                      "--canvas", "1500x2000@200", "--glyph-reuse", "--glyph-debug")
+            check_pdf(gr, 4)
+            check_bookmarks(gr)
+            assert os.path.exists(os.path.join(tmp, "gr glyphs.pdf")), "no --glyph-debug file"
+            with pikepdf.open(gr) as pdf:
+                layers = [o for o in pdf.objects if isinstance(o, pikepdf.Stream) and o.get("/BookscanGlyphs")]
+                refs = sum(o.read_bytes().count(b" Do") for o in layers)
+                assert layers and refs > 100, f"glyph reuse placed too few glyphs ({refs}): {out}"
+                assert all(o.read_bytes().startswith(b"0.784 0.784 0.769 rg") for o in layers), \
+                    "reused glyphs are not in the night text colour"
+            a, b = (render_page1(p) for p in (vec, gr))
+            assert np.abs(a - b).mean() < 3, f"--glyph-reuse page looks different: {np.abs(a - b).mean():.2f}"
         else:
             print("potrace not found: --vector test skipped")
         print("OK")

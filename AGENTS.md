@@ -102,6 +102,10 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
   - a mix of two looks where some words fall back to tracing.
 
   The owner judged tracing "clearly better".
+- **Experimental `--glyph-reuse` (`glyph_reuse.py`), still being evaluated by the owner.** Like JBIG2/DjVu symbol dictionaries: connected components of glyph size (≤ 64 px, ≥ 6 px area) are binarised exactly like `trace_page`. They are clustered by **shape**: bitmap XOR ≤ 0.20 × area after centroid alignment, or 0.10 for digits. OCR labels only veto a merge, against the first label seen in the cluster. Each cluster gets a template: members aligned at ×4, grayscale averaged, thresholded. **Every member is verified** against its template (XOR ≤ 0.15 at ×4), and a member that fails keeps its own outline. This guards against silently swapping e.g. 6 and 8. Templates are Form XObjects without a colour; per page, one layer marked `/BookscanInk` + `/BookscanGlyphs` sets the fill colour and places them. The rest of the page (figures, unique shapes) is traced as before, with the reused glyphs erased from the bitmap.
+  - On the 4-page real scan: 70% of 10.2k shapes from 1.26k templates, outlines 2.77 → 1.30 MB, file −40%. OCR of renders before/after showed no letter substitution, only OCR noise. With more pages the share of reused glyphs should grow and template cost per page fall.
+  - At 0.12 tolerance only 40% matched: at source resolution, sub-pixel misalignment alone gives ~12% XOR on small letters.
+  - Memory: all glyph crops of the run are kept in the main process; fine per chapter, not yet tried on the whole book in one run.
 - *Rejected: dewarping camera photos* (`page-dewarp`). It badly distorted raw spread photos. Flattening is left to the app (vFlat does it well); the script assumes flat pages.
 
 ### Recolouring existing PDFs (`recolor_pdf.py`)
@@ -129,7 +133,7 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 ## Verifying changes
 
 - Needs `tesseract` (with `eng`) and `potrace` in `PATH`, plus `pip install -r requirements.txt pytest`.
-- `python -m pytest -q tests` (~12 s): `test_recolor.py` checks the rendered paper, ink and photo colours of `recolor_pdf.py` in every mode, text extraction and bookmarks; `test_smoke.py` runs end-to-end on a synthetic scan. Covers every mode and `--vector`, and checks page count, equal page sizes, the Indexed palette, the OCR layer, vector curves in the mode's text colour, nested bookmarks, page labels, `--layout` and `--canvas`. CI runs the same tests (`.github/workflows/test.yml`).
+- `python -m pytest -q tests` (~20 s): `test_recolor.py` checks the rendered paper, ink and photo colours of `recolor_pdf.py` in every mode, text extraction and bookmarks; `test_smoke.py` runs end-to-end on a synthetic scan. Covers every mode, `--vector` and `--glyph-reuse` (looks the same as plain `--vector`), and checks page count, equal page sizes, the Indexed palette, the OCR layer, vector curves in the mode's text colour, nested bookmarks, page labels, `--layout` and `--canvas`. CI runs the same tests (`.github/workflows/test.yml`).
 - The repo uses the SHA-256 git object format, which `actions/checkout` can't fetch, so CI checks out with plain git.
 - Visually: `pdftoppm -r 300 -f 1 -l 1 -png result.pdf preview`, then zoom in on letter edges (soft in raster mode, smooth with `--vector`), the gutter shadow (gone) and headers (same height on every page).
 - Text selection: temporarily change `setTextRenderMode(3)` to `0` in `build_pdf` to see the OCR layer drawn over the scan.

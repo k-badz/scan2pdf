@@ -63,6 +63,8 @@ python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 |---|---|
 | `--mode` | `sepia`, `gray`, `night`, `white`, `all` (= sepia + gray + night, default) or `custom` |
 | `--vector` | Vector outlines for text and line art (needs potrace). About 1.5× larger files. |
+| `--glyph-reuse` | **Experimental**, with `--vector`: repeated letter shapes are traced once and reused on every page (like a font built from the scan). About 40% smaller files. |
+| `--glyph-debug` | With `--glyph-reuse`: also writes `<output> glyphs.pdf`, with the reused letters in red. |
 | `--first-page N` | Number of the first page. It decides even/odd alignment. |
 | `-o FILE` | Output name. With `--mode all`, the mode name is appended. |
 | `--bg`, `--fg` | Hex colours for `--mode custom` |

@@ -200,21 +200,32 @@ def photo_mask(o):
         out |= seeds
     return out
 
-def trace_page(img, dpi, fg_hex, pdf_path):
-    """Vector outlines (potrace) of everything dark in img; local threshold keeps light print intact."""
+def threshold_map(img):
+    """Local threshold for tracing: halfway between paper and the local ink level."""
     ink = cv2.erode(img, np.ones((15, 15), np.uint8)).astype(np.float32)
     ink = np.clip(cv2.GaussianBlur(ink, (0, 0), 20), 0, 170)
-    tmap = (255 + ink) / 2                                      # halfway between paper and local ink
-    big = cv2.resize(img, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC).astype(np.float32)
-    tbig = cv2.resize(tmap, (big.shape[1], big.shape[0]), interpolation=cv2.INTER_LINEAR)
-    bw = (big < tbig).astype(np.uint8); h, w = bw.shape
+    return (255 + ink) / 2
+
+def potrace_bitmap(bw, dpi, fg_hex, pdf_path):
+    """Traces a 0/1 bitmap (at dpi) into a one-page PDF of filled outlines."""
+    h, w = bw.shape
     pbm = pdf_path[:-4] + ".pbm"
     with open(pbm, "wb") as f:
         f.write(f"P4\n{w} {h}\n".encode()); f.write(np.packbits(bw, axis=1).tobytes())
-    subprocess.run(["potrace", pbm, "-b", "pdf", "-r", str(dpi * 4), "-t", "4", "-a", "1.0", "-O", "0.2",
+    subprocess.run(["potrace", pbm, "-b", "pdf", "-r", str(dpi), "-t", "4", "-a", "1.0", "-O", "0.2",
                     "-C", "#" + fg_hex, "-o", pdf_path], check=True)
     os.remove(pbm)
     return pdf_path
+
+def trace_page(img, dpi, fg_hex, pdf_path, erase=()):
+    """Vector outlines (potrace) of everything dark in img; local threshold keeps light print intact.
+    erase: (y, x, mask) at 4x scale, pixels left out (glyphs drawn from shared templates instead)."""
+    big = cv2.resize(img, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC).astype(np.float32)
+    tbig = cv2.resize(threshold_map(img), (big.shape[1], big.shape[0]), interpolation=cv2.INTER_LINEAR)
+    bw = (big < tbig).astype(np.uint8)
+    for y, x, m in erase:
+        bw[y:y + m.shape[0], x:x + m.shape[1]][m] = 0
+    return potrace_bitmap(bw, dpi * 4, fg_hex, pdf_path)
 
 INK = pikepdf.Name("/BookscanInk")              # marks traced outlines, recoloured by apply_mode
 
@@ -457,7 +468,7 @@ def _clean_task(job):
 
 def _page_task(job):
     """Places one cropped page on the canvas, OCRs it and (--vector) splits and traces it."""
-    crop_png, num, W, H, dpi, base, lang, vector = job
+    crop_png, num, W, H, dpi, base, lang, vector, glyphs = job
     crop = np.asarray(Image.open(crop_png))
     fitted = crop.shape[0] > H or crop.shape[1] > W
     im = place_page(crop, num, W, H)
@@ -477,7 +488,10 @@ def _page_task(job):
         ras = np.full_like(im, 255); ras[pm > 0] = im[pm > 0]      # only photos stay raster
         draw = base + "_raster.png"; Image.fromarray(ras).save(draw, optimize=True)
         v = im.copy(); v[pm > 0] = 255
-        vec = trace_page(v, dpi, "000000", base + "_vec.pdf")      # black; apply_mode recolours it
+        if glyphs:                          # traced later, after shared glyphs are taken out
+            vec = base + "_vec.png"; Image.fromarray(v).save(vec, compress_level=1)
+        else:
+            vec = trace_page(v, dpi, "000000", base + "_vec.pdf")  # black; apply_mode recolours it
     return draw, hocr, vec, fitted
 
 def _mode_task(job):
@@ -529,6 +543,10 @@ def main():
     ap.add_argument("--dpi", type=float, default=220, help="DPI for images without that information (default 220)")
     ap.add_argument("--lang", default="eng", help="OCR language(s) for Tesseract, e.g. eng or eng+pol")
     ap.add_argument("--vector", action="store_true", help="text and line art as vector outlines (needs potrace)")
+    ap.add_argument("--glyph-reuse", action="store_true",
+                    help="EXPERIMENTAL, with --vector: trace repeated letter shapes once and reuse them")
+    ap.add_argument("--glyph-debug", action="store_true",
+                    help="with --glyph-reuse: also write '<output> glyphs.pdf' with reused glyphs in red")
     ap.add_argument("--no-ocr", action="store_true", help="skip OCR (no text layer, no bookmarks)")
     ap.add_argument("--no-bookmarks", action="store_true", help="don't add bookmarks for detected headings")
     ap.add_argument("--layout", metavar="FILE",
@@ -543,6 +561,8 @@ def main():
         sys.exit("tesseract not found in PATH (see the requirements at the top of the file) or use --no-ocr.")
     if a.vector and shutil.which("potrace") is None:
         sys.exit("potrace not found in PATH (needed for --vector, see the requirements at the top of the file).")
+    if a.glyph_reuse and not a.vector:
+        sys.exit("--glyph-reuse needs --vector")
     if a.mode == "custom" and not (a.bg and a.fg):
         sys.exit("--mode custom needs --bg and --fg (hex, e.g. --bg 2B2520 --fg E8DCC8)")
     if a.canvas:
@@ -575,7 +595,7 @@ def main():
             n = len(crop_files)
             print(f"2/4 Page layout{'' if a.no_ocr else ', OCR'}{', tracing' if a.vector else ''}...")
             tasks = [(cf, a.first_page + k, W, H, dpi, os.path.join(tmp, f"p{a.first_page + k:05d}"),
-                      None if a.no_ocr else a.lang, a.vector) for k, cf in enumerate(crop_files)]
+                      None if a.no_ocr else a.lang, a.vector, a.glyph_reuse) for k, cf in enumerate(crop_files)]
             draws, hocrs, vecs, fitted = [], [], [], []
             for k, (d, h, v, f) in enumerate(ex.map(_page_task, tasks)):
                 draws.append(d); hocrs.append(h); vecs.append(v)
@@ -588,6 +608,15 @@ def main():
                       f"{', '.join(map(str, fitted[:20]))}{' ...' if len(fitted) > 20 else ''}\n"
                       f"    (make the canvas larger in {a.layout or '--canvas'} if their text looks smaller)",
                       file=sys.stderr)
+            glyph_layers = None
+            if a.glyph_reuse:
+                import glyph_reuse
+                print("    glyph reuse (experimental)...")
+                erase, placements, templates = glyph_reuse.run(ex, vecs, hocrs, dpi, tmp)
+                rjobs = [(v, dpi, v[:-4] + ".pdf", e) for v, e in zip(vecs, erase)]
+                vecs = list(ex.map(glyph_reuse.residual_task, rjobs))
+                glyph_layers = (placements, templates)
+                t = done(t)
 
             print("3/4 Building PDF" + (" (vector)" if a.vector else "") +
                   ("" if a.no_ocr or a.no_bookmarks else ", bookmarks") + "...")
@@ -597,6 +626,8 @@ def main():
             master = os.path.join(tmp, "master.pdf")
             with pikepdf.open(raw) as pdf:
                 keep = add_vector_overlays(pdf, vecs) if a.vector else []
+                if glyph_layers:
+                    glyph_reuse.add_glyph_layers(pdf, *glyph_layers, dpi)
                 add_navigation(pdf, headings, a.first_page, dpi)
                 pdf.save(master)
                 for src in keep:
@@ -619,6 +650,10 @@ def main():
                          for name, (bgc, fgc) in targets]
             for out in ex.map(_mode_task, mode_jobs):
                 print(f"    -> {out}")
+            if a.glyph_debug and glyph_layers:
+                out = f"{stem} glyphs{ext}"
+                glyph_reuse.debug_copy(master, out)
+                print(f"    -> {out}  (reused glyphs in red)")
             done(t)
         print(f"Layout: canvas {W}x{H} px at {dpi:.1f} dpi ({source}); "
               f"to match it in other runs: --canvas {W}x{H}@{dpi:.1f}")
