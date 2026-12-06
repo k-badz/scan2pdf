@@ -1,0 +1,9 @@
+# Python 3.9+
+# Versions tested: opencv 5.0.0 (also fine with 4.x), numpy 2.5, pillow 13, pikepdf 10.16, lxml, reportlab 5.0
+# System tools (not pip): tesseract >= 4.1 (needs hocr_char_boxes), potrace (only for --vector)
+opencv-python-headless>=4.8
+numpy>=1.24
+pillow>=10.0
+pikepdf>=8.0
+lxml>=4.9
+reportlab>=4.0
