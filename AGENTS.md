@@ -79,7 +79,9 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 - **`OMP_THREAD_LIMIT=1` for tesseract.** Pages are OCR'd in parallel, and tesseract's own OpenMP threads on top of that oversubscribed the CPU: one synthetic page took over 7 minutes instead of ~1 s.
 - **Process pool** for cleaning, layout, PNG compression, OCR and tracing. Each worker loads its own page, so memory holds at most one page per worker.
 - **Trace once per page, not per mode:** potrace draws in black, and `apply_mode` replaces the colour operator (`0 g` or `r g b rg`) in forms marked `/BookscanInk`.
-- Measured (16 pages, `--mode all --vector`, 4 cores): 47.8 s → 15.1 s. `build_pdf` (reportlab) is still serial, ~0.15 s per page.
+- Measured (16 pages, `--mode all --vector`, 4 cores): 47.8 s → 15.1 s.
+- Where the time goes now (64 pages, same settings, 59.6 s): OCR + tracing 59% (already parallel, CPU-bound), PDF build incl. overlays and save 19%, writing the modes 12%, cleaning 9%.
+- *Dropped:* building the PDF in parallel chunks merged with pikepdf. At most ~10% faster, for more code and a font subset per chunk; not worth it. Real gains would need faster OCR models or less tracing upscale, both at a quality cost the owner hasn't asked for.
 
 ### Bookmarks (`find_headings`)
 
@@ -118,8 +120,7 @@ Rejected approaches were tried and compared with the owner. Don't go back to the
 2. **Photos in night mode without the negative:** a separate image in the normal palette for `photo_mask` areas.
 3. **Hand-corrected bookmarks:** write the detected headings to a file and read back an edited list.
 4. **Less junk OCR in drawings:** skip low-confidence words inside `photo_mask` or figure areas.
-5. **Speed:** build the PDF in parallel chunks and merge them with pikepdf.
-6. **`pyproject.toml`** with a `bookscan-pdf = bookscan_pdf:main` entry point, optionally published as a package.
+5. **`pyproject.toml`** with a `bookscan-pdf = bookscan_pdf:main` entry point, optionally published as a package.
 
 ## Verifying changes
 
