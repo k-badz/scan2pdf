@@ -10,13 +10,13 @@ The input is typically the PDF exported by a book-scanning app (e.g. vFlat, whic
 2. **Soft tone curve.** Paper becomes clean, and letters keep their anti-aliased (soft) edges: no thresholding, no sharpening.
 3. **Even-out of faded print.** A smooth, proportional darkness gain, so lightly printed passages match the rest.
 4. **Edge cleanup.** Removes page-edge lines and dark blobs at the borders.
-5. **Uniform layout.** Pages are resampled to one print scale (scanning apps store pages at slightly different resolutions, so the text of some pages would otherwise be smaller), cropped to content and placed on one common page size for the whole run. Even pages are aligned left and odd pages right, as in a book.
+5. **Uniform layout.** Pages are resampled to one print scale (scanning apps store pages at slightly different resolutions, so the text of some pages would otherwise be smaller), cropped to content and placed on one common page size for the whole run. Even pages are aligned left and odd pages right, as in a book. Blank pages don't count toward the page size.
 6. **OCR text layer** (Tesseract). Invisible text is placed *letter by letter* over the glyphs, so selection and search hit the right characters.
 7. **Lossless storage and colour.** Pages are stored lossless (Flate). The colour mode is applied through an indexed palette, so the image is never re-encoded.
 8. **Optional `--vector`.** Text and line art become vector outlines traced from the scan (potrace). Photos stay as images.
-9. **Bookmarks and page numbers.** Numbered headings found by OCR (`7`, `7.2`, `7.2.1`, `14L.1.1`) become nested bookmarks that open at the heading. Page labels make viewers show the book's page numbers.
+9. **Bookmarks and page numbers.** Numbered headings found by OCR (`7`, `7.2`, `7.2.1`, `14L.1.1`) become nested bookmarks that open at the heading. Page labels make viewers show the book's page numbers, roman ones for front matter too.
 
-Pages are processed in parallel, one worker per CPU core by default.
+Pages are processed in parallel: by default on half the CPU cores, fewer if free memory is short.
 
 ## Install
 
@@ -57,6 +57,10 @@ python bookscan_pdf.py photos/*.jpg --first-page 1 --mode night --dpi 300
 
 # custom colours
 python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
+
+# from the cover: page 1 of the main text is the 34th page of the scan,
+# the 32 pages before it are numbered i-xxxii, the cover has no number
+python bookscan_pdf.py scan.pdf --first-page -32 --roman-pages 32 --mode night
 ```
 
 | Option | Meaning |
@@ -65,7 +69,8 @@ python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 | `--vector` | Vector outlines for text and line art (needs potrace). Files about the same size as without it. |
 | `--glyph-reuse` | **Experimental**, with `--vector`: repeated letter shapes are traced once and reused on every page (like a font built from the scan). About half the size of plain `--vector`; slower (about 5 s of CPU time per page). |
 | `--glyph-debug` | With `--glyph-reuse`: also writes `<output> glyphs.pdf`, with the reused letters in red. |
-| `--first-page N` | Number of the first page. It decides even/odd alignment. |
+| `--first-page N` | Number of the first page. It decides even/odd alignment. For a scan that starts before page 1 (cover, front matter), count back: 0, -1, -2, ... |
+| `--roman-pages N` | The N pages before page 1 are front matter numbered i, ii, ...; pages before those (a cover) get no number. |
 | `-o FILE` | Output name. With `--mode all`, the mode name is appended. |
 | `--bg`, `--fg` | Hex colours for `--mode custom` |
 | `--lang` | Tesseract language(s), e.g. `eng` or `eng+pol` |
@@ -74,7 +79,7 @@ python bookscan_pdf.py scan.pdf --mode custom --bg 2B2520 --fg E8DCC8
 | `--canvas WxH[@DPI]` | Fixed canvas: the content area in pixels, without margins, e.g. `1500x2100@220`. Each run prints the value it used. |
 | `--no-bookmarks` | Don't add bookmarks for detected headings |
 | `--no-ocr` | Skip OCR (no text layer, no bookmarks) |
-| `--jobs` | Parallel jobs (default: CPU count) |
+| `--jobs` | Parallel jobs. Default: half the CPU count, but only as many as free memory holds (about 2 GB per job with `--glyph-reuse`, 1.3 GB with `--vector`, plus 3 GB). A larger value prints a warning: workers killed for lack of memory stop the run. |
 | `--keep-temp` | Keep the temporary folder with the processed PNG pages |
 
 Colour presets:
@@ -87,7 +92,7 @@ Colour presets:
 
 ### Bookmarks
 
-A line becomes a bookmark when it starts with a section number followed by a capitalised title, and it is either larger than the body text or (for `7.2`-style numbers) much shorter than a full text line. A chapter number alone (`7 Title`) must be clearly larger than body text, so numbered list items don't match. Very large unnumbered lines (e.g. `Index`) become top-level bookmarks. Running heads, the same title at the top of several pages, are skipped. The detected headings are printed during the run, so you can check them.
+A line becomes a bookmark when it starts with a section number followed by a capitalised title, and it is either larger than the body text or (for `7.2`-style numbers) much shorter than a full text line. A chapter number alone (`7 Title`) must be clearly larger than body text, so numbered list items don't match. Very large unnumbered lines above the page's text (e.g. `Index`) become top-level bookmarks; large text inside figures doesn't. Running heads (lines with the page's own number, or the same title at the top of several pages) and tables of contents (numbered lines with page numbers, or in runs of three or more) are skipped. The detected headings are printed during the run, so you can check them.
 
 ### Page size across runs
 
@@ -122,7 +127,7 @@ python -m pytest -q tests      # or: python tests/test_smoke.py; python tests/te
 
 `tests/test_recolor.py` generates a small vector PDF and checks the rendered colours of `recolor_pdf.py`.
 
-The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. Another test stores one synthetic page twice at different resolutions, as scanning apps do, and checks that the text comes out the same size on both pages. No copyrighted material is used or stored.
+The smoke test builds a **synthetic** scan (`tests/make_synthetic_scan.py`: original text, simulated gray paper, gutter shadow, blur, noise, page-edge line). It has a numbered chapter, sections and subsections, plus a running head and a numbered list item that must not become bookmarks. The test then runs every mode, with and without `--vector`, and checks page sizes, colours, the OCR layer, bookmarks, page labels, `--layout` and `--canvas`. Another test stores one synthetic page twice at different resolutions, as scanning apps do, and checks that the text comes out the same size on both pages. `tests/test_layout_rules.py` checks heading detection on hand-made OCR output (tables of contents, OCR slips, text in figures), roman page labels and blank pages. No copyrighted material is used or stored.
 
 Design decisions and rejected approaches are in [AGENTS.md](AGENTS.md).
 

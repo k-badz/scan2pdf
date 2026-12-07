@@ -48,6 +48,7 @@ import cv2
 import numpy as np
 import pikepdf
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None     # our own page images: at 4x for tracing they pass Pillow's 89 Mpx limit
 from lxml import html as lxml_html
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.pdfbase import pdfmetrics
@@ -146,8 +147,8 @@ def _bbox(o):
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     b = 8; m[:b, :] = 0; m[-b:, :] = 0; m[:, :b] = 0; m[:, -b:] = 0
     r = np.where(m.sum(1) > 3)[0]; c = np.where(m.sum(0) > 3)[0]
-    if len(r) == 0 or len(c) == 0:
-        return 0, o.shape[0], 0, o.shape[1]
+    if len(r) == 0 or len(c) == 0:       # blank page: a 1 px crop, so it doesn't set the canvas size
+        return 0, 1, 0, 1
     return r[0], r[-1] + 1, c[0], c[-1] + 1
 
 def clean_page(g):
@@ -486,7 +487,44 @@ def build_pdf(out_pdf, pngs, hocrs, dpis):
     c.save()
 
 # ----------------------------------------------------------------------------- bookmarks
-HEAD_NUM = re.compile(r"^(\d{1,3}[A-Z]{0,2}(?:\.\d{1,3})*)\.?\s+(.+)$")   # 7 / 7.2 / 14L.1.1
+# 7 / 7.2 / 14L.1.1, then a space, or a gap OCR read as _ | or a dash ("7_Title", "7.2 | Title", "7.2.2 — Title")
+HEAD_NUM = re.compile(r"^(\d{1,3}[A-Z]{0,2}(?:\.\d{1,3})*)\.?(?:\s*[_|—–]+\s*|\s+)(.+)$")
+TOC_PAGE = 8          # a page with this many numbered heading candidates is a table of contents
+
+def _heading_text(text):
+    """OCR slips at the start of a heading line: I or l for 1 ("IN.2.1"), one or two stray short
+    tokens before a section number ("+ 4 7.4.1 Title", from a figure next to it)."""
+    fix = lambda t: re.sub(r"^[Il](?=[A-Z]{0,2}\.\d)", "1", t)
+    text = fix(text)
+    m = HEAD_NUM.match(text)
+    if m and _TITLE.match(m.group(2)):
+        return text
+    s = re.match(r"^(?:\S{1,2}\s+){1,2}(\S+\s.*)$", text)
+    if s:
+        rest = fix(s.group(1)); m = HEAD_NUM.match(rest)
+        if m and "." in m.group(1) and _TITLE.match(m.group(2)):
+            return rest
+    return text
+
+_TITLE = re.compile(r"[A-Z](?:[A-Za-z]|\s+[A-Za-z])")   # "Title", "A title" (not "2.5 volts")
+_FOLIO = re.compile(r"[.·…\s]*(?:\d+|[ivxlc]+|[IVXLC]+)?[.·…\s]*")   # a page number, dot leaders
+
+def roman(n):
+    out = ""
+    for v, s in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"),
+                 (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+        while n >= v:
+            out += s; n -= v
+    return out
+
+def page_label(num, roman_pages=0):
+    """The printed number of the page numbered num (page 1 = first page of the main text): arabic
+    from 1, roman (i, ii, ...) for the roman_pages pages before it, None before those (a cover)."""
+    if num >= 1:
+        return str(num)
+    if num > -roman_pages:
+        return roman(num + roman_pages)
+    return None
 
 def _hocr_lines(hocr):
     out = []
@@ -504,14 +542,16 @@ def _hocr_lines(hocr):
     out.sort(key=lambda l: l["top"])
     return out
 
-def find_headings(hocrs, first_page=1):
+def find_headings(hocrs, first_page=1, roman_pages=0):
     """Chapter/section headings from the OCR: [{page, level, title, top (px)}], in reading order.
     A heading is a numbered line (7 / 7.2 / 7.2.1, level = depth of the number) followed by a
     capitalised title, that is larger than body text (chapter numbers: clearly larger) or, for
-    sections, shorter than a text line; or a very large unnumbered line (e.g. "Index").
+    sections, shorter than a text line; or a very large unnumbered line above the page's body text
+    (e.g. "Index"; large text further down is a figure). A numbered line between two other numbered
+    lines is an entry of a table of contents, and so is every candidate of a page with many of them.
     Running heads are ignored: a candidate among the top lines of a page that carries the page's
-    own number (e.g. "14L.1 Setup 589" on page 589, also when OCR splits the number off into a
-    line at the same height), or the same title as the top line of several pages."""
+    own number (e.g. "14L.1 Setup 589" on page 589, "xxii Preface" on page xxii, also when OCR splits
+    the number off into a line at the same height), or the same title as the top line of several pages."""
     pages = [_hocr_lines(h) for h in hocrs]
     body = [l for ls in pages for l in ls if l["n"] >= 6 and l["conf"] >= 60]
     if len(body) < 5:
@@ -520,32 +560,62 @@ def find_headings(hocrs, first_page=1):
     col = float(np.percentile([l["width"] for l in body], 90))
     cands = []
     for pi, ls in enumerate(pages):
-        folio = str(first_page + pi)
+        folio = (page_label(first_page + pi, roman_pages) or "").lower()
         def has_folio(line, own=None):          # own: the heading's number, not a page number
-            return folio in [t for t in line["text"].split() if t != own]
+            return bool(folio) and folio in [t.lower() for t in line["text"].split() if t != own]
+        page_cands = []
+        texts = [_heading_text(l["text"]) for l in ls]
+        numbered = [bool(HEAD_NUM.match(t) or re.fullmatch(r"\d{1,3}[A-Z]{0,2}", t)) for t in texts]
+        folios = [i for i, t in enumerate(texts) if _FOLIO.fullmatch(t)]    # page numbers, dot leaders
+        listed = set()                  # runs of 3+ numbered lines of about the same size: a contents list
+        run = []                        # (a larger line right after one, e.g. the first section, stays)
+        skip = set(folios) | {i for i, l in enumerate(ls) if has_folio(l)}   # and running heads
+        for i in [i for i in range(len(ls)) if i not in skip] + [None]:
+            if i is not None and numbered[i]:
+                run.append(i); continue
+            if len(run) >= 3:
+                med = float(np.median([ls[j]["size"] for j in run]))
+                listed |= {j for j in run if ls[j]["size"] <= 1.08 * med}
+            run = []
+        def in_toc(li):
+            """An entry of a table of contents: in such a run, or it ends with a page number (also
+            one OCR put in a line of its own at the same height)."""
+            l, words = ls[li], texts[li].split()
+            if li in listed or (len(words) > 2 and re.fullmatch(r"\d+|[ivxlc]+", words[-1])):
+                return True
+            return any(re.search(r"\d|[ivxlc]", texts[i]) and ls[i]["top"] < l["bottom"]
+                       and l["top"] < ls[i]["bottom"] for i in folios)
         for li, l in enumerate(ls):
             if l["conf"] < 60 or l["n"] > 14:
                 continue
             rel = l["size"] / size
-            m = HEAD_NUM.match(l["text"])
+            line_text = texts[li]
+            m = HEAD_NUM.match(line_text)
             if m:
                 num, title = m.group(1), m.group(2)
-                if not re.match(r"[A-Z][A-Za-z]", title) or sum(ch.isalpha() for ch in title) < 3:
+                if not _TITLE.match(title) or sum(ch.isalpha() for ch in title) < 3 or in_toc(li):
                     continue
                 level = num.count(".") + 1
-                ok = rel >= 1.2 if level == 1 else (rel >= 1.1 or l["width"] < 0.6 * col)
+                ok = rel >= 1.2 if level == 1 else (rel >= 1.08 or l["width"] < 0.6 * col)
                 text = f"{num} {title}"
             else:
-                num, title, text, level = None, l["text"], l["text"], 1
+                num, title, level = None, line_text, 1
+                text = re.sub(r"(?<!\S)\|(?!\S)", "I", title)               # "Part |" -> "Part I"
                 letters = sum(ch.isalpha() for ch in title)
-                ok = rel >= 1.5 and l["n"] <= 8 and letters >= 3 and letters >= 0.7 * len(title.replace(" ", ""))
+                ok = (rel >= 1.5 and l["n"] <= 8 and letters >= 3 and letters >= 0.7 * len(title.replace(" ", ""))
+                      and title[:1].isupper()                               # not the rest of a split line
+                      and not any(x["n"] >= 6 and x["conf"] >= 60 and x["width"] >= 0.5 * col
+                                  for x in ls[:li]))                        # not below body text
             if ok and li < 3 and (has_folio(l, num) or any(
                     x is not l and has_folio(x) and x["top"] < l["bottom"] and l["top"] < x["bottom"]
                     for x in ls[:3])):
                 continue                                                  # running head
             if ok:
-                cands.append(dict(page=pi, level=level, title=text, top=l["top"], num=num, first=li == 0,
-                                  key=re.sub(r"[\W\d_]+", " ", title).lower().strip()))
+                page_cands.append(dict(page=pi, level=level, title=text, top=l["top"], num=num, first=li == 0,
+                                       key=re.sub(r"[\W\d_]+", " ", title).lower().strip()))
+        if sum(1 for c in page_cands if c["num"]) >= TOC_PAGE:                # table of contents
+            page_cands = [c for c in page_cands if not c["num"]]
+        cands += page_cands
     # numbered headings share their chapter number with at least one other heading
     # (drops stray matches such as "2.5 Volts" in a table or a drawing)
     chap = {}
@@ -565,12 +635,26 @@ def find_headings(hocrs, first_page=1):
         seen.add(c["title"]); out.append(c)
     return out
 
-def add_navigation(pdf, headings, first_page, dpi):
+def add_navigation(pdf, headings, first_page, dpi, roman_pages=0):
     """Bookmarks (nested by heading level, each opening at its heading) and page labels,
-    so that viewers show the book's page numbers."""
-    if first_page >= 1:
-        pdf.Root.PageLabels = pdf.make_indirect(pikepdf.Dictionary(Nums=pikepdf.Array(
-            [0, pikepdf.Dictionary(S=pikepdf.Name.D, St=first_page)])))
+    so that viewers show the book's page numbers (see page_label)."""
+    n = len(pdf.pages)
+    ranges = []                                      # [(first PDF page index, label dictionary)]
+    if first_page <= -roman_pages:                   # pages before the roman ones: no number
+        ranges.append((0, pikepdf.Dictionary()))
+    r0 = max(0, 1 - roman_pages - first_page)        # index of the page labelled i
+    if roman_pages and first_page < 1 and r0 < n:
+        ranges.append((r0, pikepdf.Dictionary(S=pikepdf.Name.r, St=first_page + r0 + roman_pages)))
+    a0 = max(0, 1 - first_page)                      # index of the page labelled 1 (or first_page)
+    if a0 < n:
+        ranges.append((a0, pikepdf.Dictionary(S=pikepdf.Name.D, St=first_page + a0)))
+    nums = []
+    for i, d in ranges:
+        if nums and nums[-2] == i:
+            nums[-2:] = []                           # a later range starting on the same page wins
+        nums += [i, d]
+    if nums:
+        pdf.Root.PageLabels = pdf.make_indirect(pikepdf.Dictionary(Nums=pikepdf.Array(nums)))
     if not headings:
         return
     k = 72.0 / dpi
@@ -712,11 +796,50 @@ def resolve_layout(a, shapes, dpi, dpi_y, fixed, source):
     return W, H, source
 
 # ----------------------------------------------------------------------------- main
+# Memory per worker (GB) measured on a 58-page real scan (canvas ~2000 x 2600 px), with headroom,
+# and what the main process holds on top: --glyph-reuse 1.6-1.8, --vector ~1.1, raster less.
+JOB_GB = {"glyph": 2.0, "vector": 1.3, "raster": 0.8}
+MAIN_GB = 3.0
+
+def available_memory_gb():
+    """Memory available to new processes (GB), or None if unknown."""
+    try:
+        if sys.platform.startswith("linux"):
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / 2 ** 20
+        if sys.platform == "win32":
+            import ctypes
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                           [(n, ctypes.c_ulonglong) for n in ("tot", "avail", "tpf", "apf", "tv", "av", "ave")]
+            m = MS(); m.len = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return m.avail / 2 ** 30
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30 * 0.6   # macOS: 60% of RAM
+    except (OSError, ValueError, AttributeError):
+        return None
+
+def default_jobs(kind):
+    """Half the CPUs, but no more workers than free memory holds. Returns (jobs, memory-limited)."""
+    cpu = max(1, (os.cpu_count() or 2) // 2)
+    mem = available_memory_gb()
+    if mem is None:
+        return cpu, False
+    fit = max(1, int((mem - MAIN_GB) / JOB_GB[kind]))
+    return min(cpu, fit), fit < cpu
+
 def main():
     ap = argparse.ArgumentParser(description="Book scans -> clean, searchable PDF (sepia/gray/night modes).")
     ap.add_argument("inputs", nargs="+", help="PDFs from a scanning app and/or images (jpg/png), in page order")
     ap.add_argument("-o", "--output", help="output file name (default: <first input>_clean.pdf)")
-    ap.add_argument("--first-page", type=int, default=1, help="number of the first page (for even/odd alignment)")
+    ap.add_argument("--first-page", type=int, default=1,
+                    help="number of the first page (for even/odd alignment); 0 or negative for pages before "
+                         "page 1, e.g. -32 when page 1 is the 34th page of the scan")
+    ap.add_argument("--roman-pages", type=int, default=0, metavar="N",
+                    help="the N pages before page 1 are numbered i, ii, ... (front matter); pages before "
+                         "those get no number")
     ap.add_argument("--mode", default="all", choices=list(MODES) + ["all", "custom"],
                     help="sepia | gray | night | white | all (= sepia+gray+night) | custom")
     ap.add_argument("--bg", help="background colour for --mode custom, hex e.g. F4ECD8")
@@ -734,7 +857,8 @@ def main():
                     help="page size shared between runs: written by the first run, reused by later ones")
     ap.add_argument("--canvas", metavar="WxH[@DPI]",
                     help="fixed canvas (content area in px, without margins), e.g. 1500x2100@220")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2, help="number of parallel jobs (default: CPUs)")
+    ap.add_argument("--jobs", type=int,
+                    help="number of parallel jobs (default: half the CPUs, fewer if free memory is short)")
     ap.add_argument("--keep-temp", action="store_true", help="keep the temporary folder with the PNGs")
     a = ap.parse_args()
 
@@ -749,7 +873,15 @@ def main():
     if a.canvas:
         parse_canvas(a.canvas)
     base_out = a.output or os.path.splitext(a.inputs[0])[0] + "_clean.pdf"
-    jobs = max(1, a.jobs)
+    kind = "glyph" if a.glyph_reuse else "vector" if a.vector else "raster"
+    if a.jobs:
+        jobs, mem_limited = max(1, a.jobs), False
+        mem = available_memory_gb()
+        if mem is not None and MAIN_GB + jobs * JOB_GB[kind] > mem:
+            print(f"  ! --jobs {jobs} may need about {MAIN_GB + jobs * JOB_GB[kind]:.0f} GB of memory, "
+                  f"{mem:.0f} GB is free: workers may get killed", file=sys.stderr)
+    else:
+        jobs, mem_limited = default_jobs(kind)
     tmp = tempfile.mkdtemp(prefix="bookscan_")
     t0 = time.time()
     def done(t):
@@ -758,7 +890,8 @@ def main():
     try:
         with ProcessPoolExecutor(max_workers=jobs) as ex:
             srcs = list_inputs(a.inputs)
-            print(f"1/4 Loading and cleaning {len(srcs)} pages ({jobs} parallel jobs)...")
+            print(f"1/4 Loading and cleaning {len(srcs)} pages ({jobs} parallel jobs"
+                  f"{', limited by free memory' if mem_limited else ''})...")
             src_dpis = [page_dpi(src, a.dpi) for src in srcs]
             for src, d in zip(srcs, src_dpis):
                 if d is None:
@@ -815,19 +948,21 @@ def main():
                   ("" if a.no_ocr or a.no_bookmarks else ", bookmarks") + "...")
             raw = os.path.join(tmp, "raw.pdf")
             build_pdf(raw, draws, hocrs, [dpi] * n)
-            headings = [] if a.no_ocr or a.no_bookmarks else find_headings(hocrs, a.first_page)
+            headings = [] if a.no_ocr or a.no_bookmarks else find_headings(hocrs, a.first_page, a.roman_pages)
             master = os.path.join(tmp, "master.pdf")
             with pikepdf.open(raw) as pdf:
                 embed_pngs(pdf, draws)
                 keep = add_vector_overlays(pdf, vecs) if a.vector else []
                 if glyph_layers:
                     glyph_reuse.add_glyph_layers(pdf, *glyph_layers, dpi)
-                add_navigation(pdf, headings, a.first_page, dpi)
+                add_navigation(pdf, headings, a.first_page, dpi, a.roman_pages)
                 pdf.save(master, object_stream_mode=pikepdf.ObjectStreamMode.generate)
                 for src in keep:
                     src.close()
             for h in headings:
-                print(f"    {'  ' * (h['level'] - 1)}{h['title']}  (p. {a.first_page + h['page']})")
+                lab = page_label(a.first_page + h["page"], a.roman_pages)
+                where = f"p. {lab}" if lab else f"PDF page {h['page'] + 1}"
+                print(f"    {'  ' * (h['level'] - 1)}{h['title']}  ({where})")
             if not (a.no_ocr or a.no_bookmarks) and not headings:
                 print("    no headings found")
             t = done(t)

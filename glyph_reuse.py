@@ -455,7 +455,8 @@ def run(ex, vec_pngs, dpi, tmp, log=print, jobs=4):
     import pickle
     pages = list(enumerate(vec_pngs))
     states, total = [], 0
-    for res, singles in ex.map(greedy_task, _chunks(pages, jobs)):
+    n = max(1, min(jobs, len(pages)))     # every n-th page per chunk: dense pages (a table of contents)
+    for res, singles in ex.map(greedy_task, [pages[k::n] for k in range(n)]):   # spread over the workers
         states += res; total += singles
     clusters = _merge(states)
     for p in range(PASSES):              # re-assign to the merged means; the last pass also verifies
