@@ -62,6 +62,24 @@ def test_headings():
                    (2, "1N.1 Alpha methods", 2), (2, "1N.2 Beta tests", 3), (3, "1N.2.1 Zeta values", 3),
                    (3, "1N.2.2 Eta checks", 3), (2, "1N.3 A dash title", 4)], got
 
+def test_headings_ocr_slips():
+    """Chapter numbers misread (8 for S, S for 3), a chapter title over two lines, a chapter title
+    with its first section and subsection right below (not a contents list), low-confidence short
+    headings, a lowercase chapter letter and ~ for the gap."""
+    p0 = ([("2S Synthetic Notes: Filters,", 100, 50, 900, 95), ("Grounds and Shields", 155, 50, 600, 95),
+           ("2S.1 Reading parts", 240, 37, 400, 94), ("2S.1.1 Why this matters", 300, 34, 400, 90)]
+          + body(360) + [("28.1.2 Big parts", 700, 34, 400, 90)] + body(760))
+    p1 = ([("28.2 Small parts", 100, 37, 400, 92), ("2S.2.1 Why?", 160, 34, 150, 50)] + body(220)
+          + [("2S.2.2 ~~ Tiny filters", 600, 33, 400, 72)] + body(660))
+    p2 = ([("SL Lab: Measuring Things", 100, 60, 900, 90), ("3L.1 First steps", 200, 37, 400, 94)] + body(260)
+          + [("3L.2 Next steps", 700, 37, 400, 94)] + body(760))
+    p3 = [("3w.1 Worked parts", 100, 37, 400, 92)] + body(160) + [("3W.2 More parts", 600, 37, 400, 92)] + body(660)
+    got = [t for _, t, _ in headings([p0, p1, p2, p3])]
+    assert got == ["2S Synthetic Notes: Filters, Grounds and Shields", "2S.1 Reading parts",
+                   "2S.1.1 Why this matters", "2S.1.2 Big parts", "2S.2 Small parts", "2S.2.1 Why?",
+                   "2S.2.2 Tiny filters", "3L Lab: Measuring Things", "3L.1 First steps", "3L.2 Next steps",
+                   "3W.1 Worked parts", "3W.2 More parts"], got
+
 def test_page_labels():
     assert [B.page_label(n, 22) for n in (-22, -21, -2, 0, 1, 5)] == [None, "i", "xx", "xxii", "1", "5"]
     pdf = pikepdf.new()
@@ -87,5 +105,5 @@ def test_blank_page_crop():
 
 def test_default_jobs():
     for kind in B.JOB_GB:
-        jobs, _ = B.default_jobs(kind)
+        jobs, _ = B.default_jobs(kind, 200)
         assert 1 <= jobs <= max(1, (os.cpu_count() or 2) // 2)

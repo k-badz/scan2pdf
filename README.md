@@ -10,7 +10,7 @@ The input is typically the PDF exported by a book-scanning app (e.g. vFlat, whic
 2. **Soft tone curve.** Paper becomes clean, and letters keep their anti-aliased (soft) edges: no thresholding, no sharpening.
 3. **Even-out of faded print.** A smooth, proportional darkness gain, so lightly printed passages match the rest.
 4. **Edge cleanup.** Removes page-edge lines and dark blobs at the borders.
-5. **Uniform layout.** Pages are resampled to one print scale (scanning apps store pages at slightly different resolutions, so the text of some pages would otherwise be smaller), cropped to content and placed on one common page size for the whole run. Even pages are aligned left and odd pages right, as in a book. Blank pages don't count toward the page size.
+5. **Uniform layout.** Pages are resampled to one print scale (scanning apps store pages at slightly different resolutions, so the text of some pages would otherwise be smaller), cropped to content and placed on one common page size for the whole run. Even pages are aligned left and odd pages right, as in a book. Blank pages and specks of dirt at the paper's edge don't count toward the page size.
 6. **OCR text layer** (Tesseract). Invisible text is placed *letter by letter* over the glyphs, so selection and search hit the right characters.
 7. **Lossless storage and colour.** Pages are stored lossless (Flate). The colour mode is applied through an indexed palette, so the image is never re-encoded.
 8. **Optional `--vector`.** Text and line art become vector outlines traced from the scan (potrace). Photos stay as images.
@@ -79,7 +79,7 @@ python bookscan_pdf.py scan.pdf --first-page -32 --roman-pages 32 --mode night
 | `--canvas WxH[@DPI]` | Fixed canvas: the content area in pixels, without margins, e.g. `1500x2100@220`. Each run prints the value it used. |
 | `--no-bookmarks` | Don't add bookmarks for detected headings |
 | `--no-ocr` | Skip OCR (no text layer, no bookmarks) |
-| `--jobs` | Parallel jobs. Default: half the CPU count, but only as many as free memory holds (about 2 GB per job with `--glyph-reuse`, 1.3 GB with `--vector`, plus 3 GB). A larger value prints a warning: workers killed for lack of memory stop the run. |
+| `--jobs` | Parallel jobs. Default: half the CPU count, but only as many as free memory holds (about 2.2 GB per job with `--glyph-reuse`, 1.3 GB with `--vector`, plus the main process: with `--glyph-reuse` about 2 GB + 20 MB per page). A larger value prints a warning: workers killed for lack of memory stop the run. |
 | `--keep-temp` | Keep the temporary folder with the processed PNG pages |
 
 Colour presets:
@@ -92,7 +92,7 @@ Colour presets:
 
 ### Bookmarks
 
-A line becomes a bookmark when it starts with a section number followed by a capitalised title, and it is either larger than the body text or (for `7.2`-style numbers) much shorter than a full text line. A chapter number alone (`7 Title`) must be clearly larger than body text, so numbered list items don't match. Very large unnumbered lines above the page's text (e.g. `Index`) become top-level bookmarks; large text inside figures doesn't. Running heads (lines with the page's own number, or the same title at the top of several pages) and tables of contents (numbered lines with page numbers, or in runs of three or more) are skipped. The detected headings are printed during the run, so you can check them.
+A line becomes a bookmark when it starts with a section number followed by a capitalised title, and it is either larger than the body text or (for `7.2`-style numbers) much shorter than a full text line. A chapter number alone (`7 Title`) must be clearly larger than body text, so numbered list items don't match. Very large unnumbered lines above the page's text (e.g. `Index`) become top-level bookmarks; large text inside figures doesn't. Running heads (lines with the page's own number, or the same title at the top of several pages) and tables of contents (numbered lines with page numbers, or in runs of three or more) are skipped. Common OCR slips are corrected: a chapter number misread as a lookalike (`18.2` for `1S.2` in a book whose chapters are numbered `1N`, `1S`, …), a title wrapped onto two lines, stray marks around the number. The detected headings are printed during the run, so you can check them.
 
 ### Page size across runs
 

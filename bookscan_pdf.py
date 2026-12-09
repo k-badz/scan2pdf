@@ -182,6 +182,17 @@ def clean_page(g):
         x, y, ww, hh, a = st[i]
         if x <= 2 or y <= 2 or x + ww >= w - 2 or y + hh >= h - 2:
             o[(lab == i) & band] = 255
+    # small specks in that strip with no other ink within R px (dirt at the paper's edge): otherwise
+    # a speck in a corner of a nearly empty page set the crop, and so the canvas of the whole run
+    sm = cv2.morphologyEx((o < 140).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))  # as _bbox
+    k, lab, st, _ = cv2.connectedComponentsWithStats(sm, 8)
+    R = 200
+    for i in range(1, k):
+        x, y, ww, hh, a = st[i]
+        if a <= 3000 and (x < E or y < E or x + ww > w - E or y + hh > h - E):
+            y0, y1, x0, x1 = max(0, y - R), min(h, y + hh + R), max(0, x - R), min(w, x + ww + R)
+            if not (sm[y0:y1, x0:x1].astype(bool) & (lab[y0:y1, x0:x1] != i)).any():
+                o[(lab == i) & band] = 255
     # 4b. page-edge lines, then crop, then once more on the crop (edges are clear there)
     _remove_edge_lines(o)
     y0, y1, x0, x1 = _bbox(o)
@@ -488,7 +499,7 @@ def build_pdf(out_pdf, pngs, hocrs, dpis):
 
 # ----------------------------------------------------------------------------- bookmarks
 # 7 / 7.2 / 14L.1.1, then a space, or a gap OCR read as _ | or a dash ("7_Title", "7.2 | Title", "7.2.2 — Title")
-HEAD_NUM = re.compile(r"^(\d{1,3}[A-Z]{0,2}(?:\.\d{1,3})*)\.?(?:\s*[_|—–]+\s*|\s+)(.+)$")
+HEAD_NUM = re.compile(r"^(\d{1,3}(?:[A-Z]{0,2}|[a-z]{1,2}(?=\.))(?:\.\d{1,3})*)\.?(?:\s*[_|—–~]+\s*|\s+)(.+)$")
 TOC_PAGE = 8          # a page with this many numbered heading candidates is a table of contents
 
 def _heading_text(text):
@@ -508,6 +519,45 @@ def _heading_text(text):
 
 _TITLE = re.compile(r"[A-Z](?:[A-Za-z]|\s+[A-Za-z])")   # "Title", "A title" (not "2.5 volts")
 _FOLIO = re.compile(r"[.·…\s]*(?:\d+|[ivxlc]+|[IVXLC]+)?[.·…\s]*")   # a page number, dot leaders
+_LOOKALIKE = [set("8S"), set("5S"), set("3S"), set("0O"), set("1Il"), set("8B")]   # OCR confusions
+
+def _clean_title(t):
+    """A lone | is a capital I ("Part |", "application |:"); stray marks at the ends go
+    ("Title :", "Title —", "_Title")."""
+    t = re.sub(r"(?<!\S)\|(?=[\s:;,.]|$)", "I", t)
+    t = re.sub(r"^[\s_|—–-]+", "", t)
+    return re.sub(r"(?:\s+[^\w\s(\[\"“'’”)\]?!]+)+$", "", t).strip()
+
+def _lookalike(a, b):
+    """Whether two chapter numbers differ only by characters OCR confuses ("18" / "1S", "SL" / "3L")."""
+    return (a != b and len(a) == len(b) and
+            all(x == y or any({x, y} <= s for s in _LOOKALIKE) for x, y in zip(a, b)))
+
+def _fix_numbers(cands):
+    """Chapter numbers OCR misread. In a book whose chapter numbers mostly end in letters (1N, 1S, 2L),
+    a chapter number of digits only that is a lookalike of one seen elsewhere is that one ("18.2" ->
+    "1S.2" when "1S" occurs; chapter 18 would be "18N" there). An unnumbered line right before a
+    numbered heading whose first word is a lookalike of that heading's chapter number is the chapter
+    title ("SL Lab: ..." before "3L.1" -> "3L Lab: ..."). Trusting the neighbours of each heading
+    instead went wrong where several in a row were misread."""
+    chap = lambda c: c["num"].split(".")[0]
+    toks = [chap(c) for c in cands if c["num"]]
+    lettered = [t for t in toks if re.fullmatch(r"\d+[A-Z]{1,2}", t)]
+    if toks and len(lettered) >= 0.5 * len(toks):
+        for c in cands:
+            if c["num"] and chap(c).isdigit():
+                alike = [t for t in set(lettered) if _lookalike(chap(c), t)]
+                if alike:
+                    fix = max(alike, key=lettered.count)
+                    c["num"] = fix + c["num"][len(chap(c)):]
+                    c["title"] = f"{c['num']} {c['title'].split(' ', 1)[1]}"
+    for i, c in enumerate(cands):                        # cands are in reading order
+        if not c["num"]:
+            nxt = next((x for x in cands[i + 1:] if x["num"]), None)
+            first, _, title = c["title"].partition(" ")
+            title = _clean_title(title)
+            if nxt and title and _lookalike(first, chap(nxt)):
+                c.update(num=chap(nxt), level=1, title=f"{chap(nxt)} {title}")
 
 def roman(n):
     out = ""
@@ -570,10 +620,12 @@ def find_headings(hocrs, first_page=1, roman_pages=0):
         listed = set()                  # runs of 3+ numbered lines of about the same size: a contents list
         run = []                        # (a larger line right after one, e.g. the first section, stays)
         skip = set(folios) | {i for i, l in enumerate(ls) if has_folio(l)}   # and running heads
+        depth = lambda i: (m.group(1).count(".") + 1) if (m := HEAD_NUM.match(texts[i])) else 1
         for i in [i for i in range(len(ls)) if i not in skip] + [None]:
             if i is not None and numbered[i]:
                 run.append(i); continue
-            if len(run) >= 3:
+            if len(run) >= 3 and any(depth(b) <= depth(a) for a, b in zip(run, run[1:])):
+                # (each line one level deeper: a chapter title, its first section and subsection)
                 med = float(np.median([ls[j]["size"] for j in run]))
                 listed |= {j for j in run if ls[j]["size"] <= 1.08 * med}
             run = []
@@ -585,22 +637,25 @@ def find_headings(hocrs, first_page=1, roman_pages=0):
                 return True
             return any(re.search(r"\d|[ivxlc]", texts[i]) and ls[i]["top"] < l["bottom"]
                        and l["top"] < ls[i]["bottom"] for i in folios)
+        consumed = set()
         for li, l in enumerate(ls):
-            if l["conf"] < 60 or l["n"] > 14:
-                continue
-            rel = l["size"] / size
             line_text = texts[li]
             m = HEAD_NUM.match(line_text)
+            # a section number is evidence of its own: short lines with odd marks ("Why?",
+            # "V=IR") get low OCR confidence
+            if l["conf"] < (45 if m else 60) or l["n"] > 14 or li in consumed:
+                continue
+            rel = l["size"] / size
             if m:
-                num, title = m.group(1), m.group(2)
+                num, title = m.group(1).upper(), m.group(2)
                 if not _TITLE.match(title) or sum(ch.isalpha() for ch in title) < 3 or in_toc(li):
                     continue
                 level = num.count(".") + 1
                 ok = rel >= 1.2 if level == 1 else (rel >= 1.08 or l["width"] < 0.6 * col)
-                text = f"{num} {title}"
+                text = f"{num} {_clean_title(title)}"
             else:
                 num, title, level = None, line_text, 1
-                text = re.sub(r"(?<!\S)\|(?!\S)", "I", title)               # "Part |" -> "Part I"
+                text = _clean_title(title)
                 letters = sum(ch.isalpha() for ch in title)
                 ok = (rel >= 1.5 and l["n"] <= 8 and letters >= 3 and letters >= 0.7 * len(title.replace(" ", ""))
                       and title[:1].isupper()                               # not the rest of a split line
@@ -610,14 +665,22 @@ def find_headings(hocrs, first_page=1, roman_pages=0):
                     x is not l and has_folio(x) and x["top"] < l["bottom"] and l["top"] < x["bottom"]
                     for x in ls[:3])):
                 continue                                                  # running head
+            if ok and rel >= 1.2 and li + 1 < len(ls):     # a large title wrapped onto a second line
+                x = ls[li + 1]
+                if (not numbered[li + 1] and li + 1 not in folios and x["conf"] >= 60
+                        and 0.85 <= x["size"] / l["size"] <= 1.18 and x["top"] - l["bottom"] < 0.8 * l["size"]
+                        and not texts[li + 1][:1].islower()):
+                    text = _clean_title(f"{text} {texts[li + 1]}"); consumed.add(li + 1)
             if ok:
                 page_cands.append(dict(page=pi, level=level, title=text, top=l["top"], num=num, first=li == 0,
-                                       key=re.sub(r"[\W\d_]+", " ", title).lower().strip()))
+                                       big=rel >= 1.5, key=re.sub(r"[\W\d_]+", " ", title).lower().strip()))
         if sum(1 for c in page_cands if c["num"]) >= TOC_PAGE:                # table of contents
             page_cands = [c for c in page_cands if not c["num"]]
         cands += page_cands
-    # numbered headings share their chapter number with at least one other heading
-    # (drops stray matches such as "2.5 Volts" in a table or a drawing)
+    _fix_numbers(cands)
+    # numbered headings share their chapter number with at least one other heading (drops stray
+    # matches such as "2.5 Volts" in a table or a drawing); a chapter title in large type needn't
+    # (a chapter whose sections are online only)
     chap = {}
     for c in cands:
         if c["num"]:
@@ -628,7 +691,7 @@ def find_headings(hocrs, first_page=1, roman_pages=0):
             tops[c["key"]] = tops.get(c["key"], 0) + 1
     out, seen = [], set()
     for c in cands:
-        if c["num"] and len(chap[c["num"].split(".")[0]]) < 2:
+        if c["num"] and len(chap[c["num"].split(".")[0]]) < 2 and not (c["level"] == 1 and c["big"]):
             continue
         if (c["first"] and tops[c["key"]] >= 2) or c["title"] in seen:
             continue
@@ -796,10 +859,15 @@ def resolve_layout(a, shapes, dpi, dpi_y, fixed, source):
     return W, H, source
 
 # ----------------------------------------------------------------------------- main
-# Memory per worker (GB) measured on a 58-page real scan (canvas ~2000 x 2600 px), with headroom,
-# and what the main process holds on top: --glyph-reuse 1.6-1.8, --vector ~1.1, raster less.
-JOB_GB = {"glyph": 2.0, "vector": 1.3, "raster": 0.8}
-MAIN_GB = 3.0
+# Memory per worker (GB), measured on real scans (canvas ~1700 x 2400 px) with headroom: --glyph-reuse
+# 1.6-2.0, --vector ~1.1, raster less. The main process grows with the run, most with --glyph-reuse
+# (2.7 GB at 58 pages, 5.1 GB at 188): base + per page.
+JOB_GB = {"glyph": 2.2, "vector": 1.3, "raster": 0.8}
+MAIN_GB = {"glyph": (2.0, 0.02), "vector": (2.0, 0.006), "raster": (1.5, 0.003)}
+
+def main_gb(kind, pages):
+    base, per_page = MAIN_GB[kind]
+    return base + per_page * pages
 
 def available_memory_gb():
     """Memory available to new processes (GB), or None if unknown."""
@@ -821,13 +889,13 @@ def available_memory_gb():
     except (OSError, ValueError, AttributeError):
         return None
 
-def default_jobs(kind):
+def default_jobs(kind, pages=0):
     """Half the CPUs, but no more workers than free memory holds. Returns (jobs, memory-limited)."""
     cpu = max(1, (os.cpu_count() or 2) // 2)
     mem = available_memory_gb()
     if mem is None:
         return cpu, False
-    fit = max(1, int((mem - MAIN_GB) / JOB_GB[kind]))
+    fit = max(1, int((mem - main_gb(kind, pages)) / JOB_GB[kind]))
     return min(cpu, fit), fit < cpu
 
 def main():
@@ -874,14 +942,19 @@ def main():
         parse_canvas(a.canvas)
     base_out = a.output or os.path.splitext(a.inputs[0])[0] + "_clean.pdf"
     kind = "glyph" if a.glyph_reuse else "vector" if a.vector else "raster"
+    srcs = list_inputs(a.inputs)
+    src_dpis = [page_dpi(src, a.dpi) for src in srcs]
+    for pdf in _open_pdfs.values():     # workers open their own: forked ones would share the file offset
+        pdf.close()
+    _open_pdfs.clear()
     if a.jobs:
         jobs, mem_limited = max(1, a.jobs), False
-        mem = available_memory_gb()
-        if mem is not None and MAIN_GB + jobs * JOB_GB[kind] > mem:
-            print(f"  ! --jobs {jobs} may need about {MAIN_GB + jobs * JOB_GB[kind]:.0f} GB of memory, "
+        mem, need = available_memory_gb(), main_gb(kind, len(srcs)) + max(1, a.jobs) * JOB_GB[kind]
+        if mem is not None and need > mem:
+            print(f"  ! --jobs {jobs} may need about {need:.0f} GB of memory, "
                   f"{mem:.0f} GB is free: workers may get killed", file=sys.stderr)
     else:
-        jobs, mem_limited = default_jobs(kind)
+        jobs, mem_limited = default_jobs(kind, len(srcs))
     tmp = tempfile.mkdtemp(prefix="bookscan_")
     t0 = time.time()
     def done(t):
@@ -889,10 +962,8 @@ def main():
         return time.time()
     try:
         with ProcessPoolExecutor(max_workers=jobs) as ex:
-            srcs = list_inputs(a.inputs)
             print(f"1/4 Loading and cleaning {len(srcs)} pages ({jobs} parallel jobs"
                   f"{', limited by free memory' if mem_limited else ''})...")
-            src_dpis = [page_dpi(src, a.dpi) for src in srcs]
             for src, d in zip(srcs, src_dpis):
                 if d is None:
                     print(f"  ! {src[0]}: page {src[1] + 1} has no image, skipping", file=sys.stderr)
